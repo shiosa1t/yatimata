@@ -1,0 +1,162 @@
+/* Yatimata Console。色と文字の決まり:
+   地は黒、面は #0A0A0A。青は実行できたものと検査対象。朱色は「核が止めた」専用。
+   発見の状態は白の濃淡で表す(確定は白地、要確認は白枠、候補は灰色枠)。角の丸みは 2px。 */
+:root {
+  --bg: #000000;
+  --panel: #0A0A0A;
+  --line: #262626;
+  --line-strong: #5C5C5C;
+  --text: #EDEDED;
+  --muted: #A1A1A1;
+  --pass: #4C8DFF;        /* 実行できたもの(青) */
+  --stop: #E8472E;        /* 核が止めたもの専用(朱色) */
+  --radius: 2px;
+  --mono: 'JetBrains Mono', ui-monospace, 'SFMono-Regular', Menlo, monospace;
+  --sans: 'Inter', 'Noto Sans JP', system-ui, sans-serif;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; background: var(--bg); overflow: hidden; }
+body { color: var(--text); font-family: var(--sans); font-size: 16px; line-height: 24px; }
+button, input { font: inherit; color: inherit; }
+button { cursor: pointer; }
+button:disabled { cursor: default; }
+
+/* 1680 x 896 の固定の舞台を、窓の大きさに合わせて縮める(app.js の fit)。 */
+#stage { position: absolute; left: 0; top: 0; width: 1680px; height: 896px; transform-origin: 0 0; }
+.abs { position: absolute; }
+.mono { font-family: var(--mono); }
+.muted { color: var(--muted); }
+.dim { transition: opacity 0.15s; }
+.dim.off { opacity: 0.3; }
+.grow { flex: 1 1 0; }
+
+.panel { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); }
+.panel.host { border-color: var(--line-strong); }
+.h2 { font-size: 20px; line-height: 28px; font-weight: 700; }
+.tag { display: flex; align-items: center; height: 32px; padding: 0 12px; border: 1px solid var(--line-strong); border-radius: var(--radius); font-size: 14px; white-space: nowrap; }
+.tag:empty, .tag[hidden] { display: none; }
+a.tag { color: inherit; text-decoration: none; }
+
+/* 上の帯 */
+#band { left: 64px; top: 28px; width: 1192px; height: 56px; display: flex; align-items: center; gap: 20px; }
+#logo { display: block; height: 24px; width: auto; image-rendering: pixelated; }
+#runId { font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 300px; }
+#runStatus.live { border-color: var(--pass); }
+#clock { white-space: nowrap; }
+.stop-all { flex: none; width: 176px; height: 56px; border: 0; border-radius: var(--radius); background: var(--text); color: #000; font-size: 18px; font-weight: 700; }
+.stop-all:disabled { background: transparent; border: 1px solid var(--line-strong); color: var(--muted); }
+#notice { left: 64px; top: 96px; width: 1192px; height: 24px; font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#chatToggle { display: none; left: 1264px; top: 36px; width: 48px; height: 40px; background: transparent; border: 1px solid var(--line-strong); border-radius: var(--radius); font-size: 14px; }
+
+/* 左: この機械と口 */
+#hostPanel { left: 64px; top: 136px; width: 232px; height: 496px; }
+#hostName { left: 80px; top: 152px; width: 200px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#hostCounts { left: 80px; top: 184px; width: 200px; font-size: 14px; white-space: nowrap; overflow: hidden; }
+#ifs { left: 80px; top: 220px; width: 200px; height: 396px; display: flex; flex-direction: column; justify-content: space-between; gap: 12px; }
+#ifs.few { justify-content: flex-start; gap: 36px; }
+
+.card { display: block; width: 100%; text-align: left; padding: 10px 14px; background: #000; border: 1px solid var(--line-strong); border-radius: var(--radius); color: inherit; }
+.card b { display: block; font-size: 18px; line-height: 26px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.card .mono { display: block; font-size: 13px; line-height: 22px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.card .n { float: right; font-weight: 700; margin-left: 8px; }
+.card[aria-pressed="true"] { border-color: var(--text); }
+.card.iface { flex: none; min-height: 72px; }
+.card.iface.bad { border-style: dashed; }
+
+/* 中央: 検査対象 */
+#targets { left: 424px; top: 136px; width: 288px; height: 496px; display: flex; flex-direction: column; justify-content: center; gap: 28px; }
+#targets .subject { flex: none; padding: 0 2px 2px; }
+#targets .subject .label { display: block; font-size: 13px; line-height: 18px; color: var(--muted); }
+#targets .subject .name { display: block; font-size: 24px; line-height: 34px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* まだ扱っていない面。押せない、線も付かない。 */
+.card.target.later { border: 1px solid var(--line); color: var(--muted); cursor: default; }
+.card.target.later .name { font-weight: 500; color: var(--muted); }
+#targets.dense { gap: 10px; }
+#targets.dense .card.target { padding-top: 6px; padding-bottom: 6px; }
+#targets.dense .card.target .name { font-size: 18px; line-height: 26px; }
+#targets.dense .card.target .facts { line-height: 18px; }
+#targets.dense .card.target.band { padding-top: 5px; padding-bottom: 5px; }
+#targets.dense .card.target.band .facts { display: none; }
+.card.target { flex: none; border: 2px solid var(--pass); padding: 12px 16px 12px 44px; }
+.card.target.main { border-width: 3px; padding-top: 16px; padding-bottom: 16px; }
+.card.target .label { display: block; font-size: 13px; line-height: 18px; color: var(--muted); }
+.card.target .label:empty { display: none; }
+.card.target .name { display: block; font-size: 20px; line-height: 30px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.card.target.main .name { font-size: 26px; line-height: 40px; }
+/* 受信してよい帯域。検査対象ではないので、青い枠にしない。 */
+.card.target.band { border: 1px dashed var(--line-strong); padding-top: 8px; padding-bottom: 8px; }
+.card.target.band .name { font-family: var(--mono); font-size: 15px; line-height: 24px; font-weight: 400; color: var(--muted); }
+#home { display: block; flex: none; }
+.card.target .facts { display: block; font-family: var(--mono); font-size: 13px; line-height: 22px; color: var(--muted); }
+.card.target .facts span { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+#wires { left: 280px; top: 136px; width: 144px; height: 496px; overflow: visible; pointer-events: none; }
+#wires path.wire { fill: none; stroke: var(--pass); stroke-width: 2; }
+#wires path.head { fill: var(--pass); stroke: none; }
+#wires text { fill: var(--text); font-family: var(--sans); font-size: 16px; font-weight: 700; text-anchor: middle; }
+#wires g.off { opacity: 0.3; }
+/* まだ 1 件も通っていない線は灰色。 */
+#wires g.idle path.wire { stroke: var(--line-strong); }
+#wires g.idle path.head { fill: var(--line-strong); }
+#wires g.idle text { fill: var(--muted); }
+.port.idle { background: var(--line-strong); color: var(--text); }
+#wires g { transition: opacity 0.15s; }
+#ports { left: 0; top: 0; width: 0; height: 0; }
+.port { position: absolute; display: flex; align-items: center; justify-content: center; width: 64px; height: 32px; background: var(--pass); color: #000; border-radius: var(--radius); font-size: 13px; font-weight: 700; }
+
+/* 右: 発見 */
+#findPanel { left: 760px; top: 136px; width: 496px; height: 496px; }
+#findHead { left: 784px; top: 152px; }
+#findings { left: 776px; top: 196px; width: 464px; height: 420px; display: flex; flex-direction: column; gap: 8px; overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--line-strong) transparent; }
+#findings .empty { padding: 8px; font-size: 14px; color: var(--muted); }
+.finding { flex: none; display: grid; grid-template-columns: 56px minmax(0, 1fr); column-gap: 14px; align-items: center; width: 100%; min-height: 64px; padding: 8px 12px; background: #000; border: 1px solid var(--line); border-radius: var(--radius); text-align: left; }
+.finding[aria-expanded="true"] { background: #141414; border-color: var(--text); }
+.finding .sev { display: flex; align-items: center; justify-content: center; width: 56px; height: 28px; border: 1px solid var(--line-strong); color: var(--muted); font-size: 14px; font-weight: 700; white-space: nowrap; }
+.finding .sev[data-state="verified"] { background: var(--text); border-color: var(--text); color: #000; }
+.finding .sev[data-state="review"] { border-color: var(--text); color: var(--text); }
+.finding[data-state="duplicate"] .title, .finding[data-state="rejected"] .title { color: var(--muted); font-weight: 400; }
+.finding .title { display: block; font-weight: 600; overflow-wrap: anywhere; }
+.finding .where { display: block; font-size: 13px; line-height: 20px; color: var(--muted); }
+.evidence { flex: none; display: none; flex-direction: column; gap: 2px; padding: 4px 12px 8px 82px; font-family: var(--mono); font-size: 13px; line-height: 20px; color: var(--muted); overflow-wrap: anywhere; }
+.evidence.open { display: flex; }
+
+/* 下: 時系列 */
+#timePanel { left: 64px; top: 668px; width: 1192px; height: 164px; }
+#filter { left: 88px; top: 678px; display: none; align-items: center; gap: 16px; height: 40px; }
+#filter.on { display: flex; }
+#filter button { display: flex; align-items: center; gap: 10px; height: 40px; padding: 0 16px; background: transparent; border: 1px solid var(--pass); border-radius: var(--radius); font-weight: 500; }
+#cols { left: 88px; top: 726px; width: 1144px; height: 72px; display: flex; gap: 4px; }
+#cols.dense { gap: 2px; }
+#cols > div { flex: 1 1 0; height: 72px; border-bottom: 2px solid var(--line); }
+#cols > div.elapsed { border-bottom-color: var(--line-strong); }
+#segs { left: 88px; top: 722px; width: 1144px; height: 80px; display: flex; }
+#segs > button { flex: 1 1 0; min-width: 0; height: 80px; padding: 0; background: transparent; border: 1px solid transparent; border-radius: 0; }
+#segs > button[aria-pressed="true"] { border-color: var(--text); }
+.axis { top: 806px; font-family: var(--mono); font-size: 13px; line-height: 16px; color: var(--muted); white-space: nowrap; }
+#axisStart { left: 88px; }
+#axisScale { left: 560px; width: 200px; text-align: center; }
+#axisEnd { left: 1032px; width: 200px; text-align: right; }
+
+/* 右端: アシスタント */
+#chat { left: 1296px; top: 0; width: 384px; height: 896px; display: flex; flex-direction: column; background: var(--panel); border-left: 1px solid var(--line); }
+#chat .head { display: flex; align-items: center; justify-content: space-between; padding: 44px 24px 12px; font-weight: 700; }
+#chatClose { display: none; width: 40px; height: 40px; margin: -8px -8px -8px 0; background: transparent; border: 0; font-size: 20px; color: var(--muted); }
+#msgs { flex: 1 1 0; min-height: 0; overflow-y: auto; display: flex; flex-direction: column-reverse; gap: 14px; padding: 12px 24px; scrollbar-width: thin; scrollbar-color: var(--line-strong) transparent; }
+.msg { overflow-wrap: anywhere; }
+.msg.me { align-self: flex-end; max-width: 272px; padding: 8px 14px; background: #1F1F1F; border-radius: var(--radius); }
+.msg.ai { align-self: flex-start; max-width: 312px; display: flex; flex-direction: column; gap: 6px; }
+.msg.ai.wait { color: var(--muted); }
+.msg .act { display: flex; align-items: center; gap: 8px; font-size: 13px; line-height: 16px; color: #8FB2F5; }
+.msg .act::before { content: ''; flex: none; width: 8px; height: 8px; background: var(--pass); }
+#ask { display: flex; gap: 8px; margin: 0; padding: 4px 24px 24px; }
+#ask input { flex: 1 1 0; min-width: 0; height: 48px; padding: 0 14px; background: #000; border: 1px solid var(--line-strong); border-radius: var(--radius); }
+#ask button { display: flex; align-items: center; justify-content: center; width: 48px; height: 48px; padding: 0; background: var(--text); border: 0; border-radius: var(--radius); }
+button:focus-visible, input:focus-visible { outline: 2px solid var(--pass); outline-offset: 2px; }
+
+/* 狭い窓(1440 未満): アシスタント欄を開閉式にする。舞台は 1320 幅として縮める。 */
+body.narrow #chatToggle { display: block; }
+body.narrow #chatClose { display: block; }
+body.narrow #chat { left: 936px; display: none; box-shadow: -24px 0 48px rgba(0, 0, 0, 0.8); }
+body.narrow.chat-open #chat { display: flex; }
+
+@media (prefers-reduced-motion: reduce) { .dim, #wires g { transition: none; } }

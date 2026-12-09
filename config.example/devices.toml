@@ -1,0 +1,19 @@
+# 核の下につながる機材。種類(kind)ごとにドライバがある。
+# `yatimata setup` の画面で、つながっている機材から選んで書ける。手で書くときは下の例を使う。
+
+# USB Wi-Fi アダプタ。モニターモードで受信専用。
+# expect_* は取り違えの防止。この機械の通信に使っているインタフェースを誤って操作しないため、
+# ドライバ名と MAC が一致しないときは使わない。
+# [[device]]
+# id = "wifi0"
+# kind = "wifi_monitor"
+# iface = "wlan1"
+# mon_iface = "ymon0"
+# expect_driver = "mt76x2u"
+# expect_mac = "00:11:22:33:44:55"
+
+# HackRF One。受信専用。
+# [[device]]
+# id = "sdr0"
+# kind = "hackrf"
+# serial = "0000000000000000000000000000000"

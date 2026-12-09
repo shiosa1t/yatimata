@@ -1,0 +1,20 @@
+# Model Gateway。認証情報を持つのはこのプロセスだけ。
+# 認証情報は EnvironmentFile で渡す(所有者 root、権限 600)。設定ファイルやログには書かない。
+[Unit]
+Description=Yatimata model gateway
+After=yatimata-daemon.service
+Requires=yatimata-daemon.service
+
+[Service]
+WorkingDirectory=/opt/yatimata
+EnvironmentFile=-/etc/yatimata/gateway.env
+ExecStart=/opt/yatimata/bin/yatimata gateway --config /opt/yatimata/config/harness.toml
+Restart=on-failure
+# 外に出る通信は、このプロセスからの HTTPS だけ。対象のネットワークや機材には触れない。
+PrivateDevices=yes
+ProtectSystem=strict
+ReadWritePaths=/opt/yatimata/run
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

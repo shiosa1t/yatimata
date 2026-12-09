@@ -1,0 +1,82 @@
+/* Yatimata はじめに。実行画面と同じ決まり: 地は黒、面は #0A0A0A、角の丸みは 2px。
+   朱色は「核が止めた」専用なので、ここでは使わない。済みは白、まだは灰色で表す。 */
+:root {
+  --bg: #000000;
+  --panel: #0A0A0A;
+  --line: #262626;
+  --line-strong: #5C5C5C;
+  --text: #EDEDED;
+  --muted: #A1A1A1;
+  --pass: #4C8DFF;
+  --radius: 2px;
+  --mono: 'JetBrains Mono', ui-monospace, 'SFMono-Regular', Menlo, monospace;
+  --sans: 'Inter', 'Noto Sans JP', system-ui, sans-serif;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; background: var(--bg); }
+body { color: var(--text); font-family: var(--sans); font-size: 16px; line-height: 26px; padding: 28px 64px 64px; max-width: 1320px; }
+button, input, textarea, select { font: inherit; color: inherit; }
+button { cursor: pointer; }
+a { color: inherit; }
+.grow { flex: 1 1 0; }
+.muted { color: var(--muted); }
+.mono { font-family: var(--mono); }
+
+header { display: flex; align-items: center; gap: 20px; height: 56px; }
+#logo { display: block; height: 24px; width: auto; image-rendering: pixelated; }
+.title { font-size: 20px; font-weight: 700; }
+.btn { display: inline-flex; align-items: center; height: 40px; padding: 0 18px; border: 0; border-radius: var(--radius); background: var(--text); color: #000; font-weight: 700; font-size: 15px; text-decoration: none; white-space: nowrap; }
+.btn.ghost { background: transparent; color: var(--text); border: 1px solid var(--line-strong); font-weight: 500; }
+.btn:disabled { background: transparent; color: var(--muted); border: 1px solid var(--line); cursor: default; }
+.note { margin: 12px 0 0; min-height: 26px; font-size: 14px; color: var(--muted); }
+.note code { color: var(--text); }
+
+main { display: grid; grid-template-columns: 280px minmax(0, 1fr); gap: 32px; margin-top: 20px; align-items: start; }
+#steps { display: flex; flex-direction: column; gap: 8px; }
+.step { display: flex; align-items: center; gap: 12px; width: 100%; height: 56px; padding: 0 14px; text-align: left; background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); }
+.step[aria-current="true"] { border-color: var(--text); background: #000; }
+.step .num { width: 26px; height: 26px; flex: none; display: flex; align-items: center; justify-content: center; border: 1px solid var(--line-strong); border-radius: var(--radius); font-size: 13px; font-family: var(--mono); color: var(--muted); }
+.step.ok .num { background: var(--text); border-color: var(--text); color: #000; }
+.step .name { flex: 1 1 0; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.step .st { font-size: 13px; color: var(--muted); }
+.step.ok .st { color: var(--text); }
+
+#detail { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 24px 28px 28px; min-height: 420px; }
+#detail h2 { margin: 0 0 4px; font-size: 22px; line-height: 32px; }
+#detail .lead { margin: 0 0 16px; color: var(--muted); font-size: 15px; }
+#detail h3 { margin: 24px 0 8px; font-size: 15px; font-weight: 700; }
+ul.facts { margin: 0; padding: 0; list-style: none; }
+ul.facts li { padding: 6px 0; border-top: 1px solid var(--line); font-size: 15px; overflow-wrap: anywhere; }
+ul.facts li:first-child { border-top: 0; }
+
+.cmd { display: flex; align-items: stretch; gap: 8px; margin: 8px 0; }
+.cmd code { flex: 1 1 0; min-width: 0; padding: 9px 12px; background: #000; border: 1px solid var(--line); border-radius: var(--radius); font-family: var(--mono); font-size: 14px; line-height: 22px; overflow-x: auto; white-space: pre; user-select: all; }
+.cmd button { flex: none; width: 76px; background: transparent; border: 1px solid var(--line-strong); border-radius: var(--radius); font-size: 14px; }
+
+form { margin-top: 8px; }
+.pick { display: flex; align-items: flex-start; gap: 12px; padding: 12px 14px; margin: 8px 0; background: #000; border: 1px solid var(--line-strong); border-radius: var(--radius); }
+.pick.off { border-color: var(--line); color: var(--muted); }
+.pick input { margin: 6px 0 0; width: 16px; height: 16px; accent-color: var(--pass); flex: none; }
+.pick b { display: block; font-size: 16px; }
+.pick .mono { display: block; font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
+label.field { display: block; margin: 14px 0 0; font-size: 14px; color: var(--muted); }
+label.field span.hint { display: block; font-size: 13px; }
+label.field input[type="text"], label.field textarea, label.field select { display: block; width: 100%; margin-top: 6px; padding: 9px 12px; background: #000; border: 1px solid var(--line-strong); border-radius: var(--radius); color: var(--text); font-family: var(--mono); font-size: 14px; line-height: 22px; }
+label.field textarea { min-height: 92px; resize: vertical; }
+label.field select { width: 200px; }
+input:focus-visible, textarea:focus-visible, select:focus-visible, button:focus-visible, a:focus-visible { outline: 2px solid var(--pass); outline-offset: 2px; }
+.row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 0 20px; }
+.confirm { display: flex; align-items: flex-start; gap: 12px; margin: 20px 0 0; padding: 14px; border: 1px solid var(--text); border-radius: var(--radius); font-size: 15px; }
+.confirm input { margin: 5px 0 0; width: 16px; height: 16px; accent-color: var(--pass); flex: none; }
+.actions { display: flex; align-items: center; gap: 16px; margin-top: 20px; flex-wrap: wrap; }
+.result { font-size: 14px; color: var(--muted); overflow-wrap: anywhere; }
+.result.err { color: var(--text); border-left: 2px solid var(--text); padding-left: 10px; }
+
+@media (max-width: 900px) {
+  body { padding: 20px; }
+  main { grid-template-columns: 1fr; }
+  .row2 { grid-template-columns: 1fr; }
+}
+
+/* 受信専用のビルドであることの知らせ。 */
+#mode .rxonly { display: block; margin-top: 6px; color: var(--ink, inherit); font-weight: 600; }

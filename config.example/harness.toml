@@ -1,0 +1,49 @@
+# Yatimata の設定。役割とモデルの対応、予算、並列数など。
+# 許可範囲(scope.toml)と承認(approvals.toml)は別ファイルで、オペレーターだけが書く。
+
+[paths]
+data = "data"
+run = "run"
+bin = "bin"
+
+[operator]
+# オペレーターとして扱うユーザー ID(核と同じユーザーと root は常に含まれる)。
+uids = [1000]
+
+[console]
+# 実行画面は 127.0.0.1 だけで待ち受ける。別の端末からは、同じ機械の中継(tailscale serve)を通す。
+# ここには、その中継を通して開くときの名前を書く(ポートや http:// は付けない)。
+hosts = []
+
+[limits]
+max_parallel = 3          # 作業役の並列数の上限
+job_time = "20m"          # 仕事 1 つの経過時間の上限
+job_occupancy = "10m"     # 仕事 1 つが実機を占有できる時間の上限
+min_free = "500MB"        # これを下回ったら取得を断る
+max_turns = 24
+context_tokens = 6000     # Context Builder が組み立てる文脈の上限(概算)
+
+[sandbox]
+# "systemd": 作業役を systemd-run で隔離する(核を root で動かすこと)。
+# "none": 隔離なし。開発用。作業役の OS レベルの隔離は効かない。
+mode = "systemd"
+memory_max = "512M"
+
+[verify]
+deterministic_trials = 2      # 決定的な事象は最低 2 回再現する
+nondeterministic_trials = 8   # 非決定的な事象の試行回数(事前登録)
+pass_rate = 0.5               # 非決定的な事象の合格基準(事前登録)
+settle = "600ms"
+
+[budget]
+# 実機時間・モデル呼び出し量・経過時間は独立した制約。
+# 配分は固定: 実機 探索60/検証25/復旧15、モデル 作業役50/計画役20/検証役20/予備10。
+device_time = "30m"
+model_tokens = 2000000
+wall_time = "2h"
+
+[ablation]
+# 段階比較(実験 A)用。完全版はすべて true。
+graph_state = true
+role_separation = true
+internal_verification = true

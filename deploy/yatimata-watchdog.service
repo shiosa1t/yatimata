@@ -1,0 +1,11 @@
+# ウォッチドッグ。核から独立して動き、核が止まったら実機側の操作を止める。
+[Unit]
+Description=Yatimata watchdog
+
+[Service]
+WorkingDirectory=/opt/yatimata
+ExecStart=/opt/yatimata/bin/yatimata watchdog --config /opt/yatimata/config/harness.toml
+Restart=always
+
+[Install]
+WantedBy=multi-user.target

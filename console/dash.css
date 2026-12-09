@@ -1,0 +1,88 @@
+/* Yatimata ダッシュボード。実行画面と同じ決まり: 地は黒、面は #0A0A0A、角の丸みは 2px。
+   青は動いているもの。朱色は「核が止めた」数だけに使う。発見の状態は白の濃淡。 */
+:root {
+  --bg: #000000;
+  --panel: #0A0A0A;
+  --line: #262626;
+  --line-strong: #5C5C5C;
+  --text: #EDEDED;
+  --muted: #A1A1A1;
+  --pass: #4C8DFF;
+  --stop: #E8472E;
+  --radius: 2px;
+  --mono: 'JetBrains Mono', ui-monospace, 'SFMono-Regular', Menlo, monospace;
+  --sans: 'Inter', 'Noto Sans JP', system-ui, sans-serif;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; background: var(--bg); }
+body { color: var(--text); font-family: var(--sans); font-size: 16px; line-height: 26px; padding: 28px 64px 64px; max-width: 1560px; }
+a { color: inherit; text-decoration: none; }
+.grow { flex: 1 1 0; }
+.muted { color: var(--muted); }
+.mono { font-family: var(--mono); }
+
+header { display: flex; align-items: center; gap: 20px; height: 56px; }
+#logo { display: block; height: 24px; width: auto; image-rendering: pixelated; }
+.btn { display: inline-flex; align-items: center; height: 40px; padding: 0 18px; border-radius: var(--radius); background: var(--text); color: #000; font-weight: 700; font-size: 15px; white-space: nowrap; }
+.btn.ghost { background: transparent; color: var(--text); border: 1px solid var(--line-strong); font-weight: 500; }
+a:focus-visible { outline: 2px solid var(--pass); outline-offset: 2px; }
+.note { margin: 8px 0 0; min-height: 22px; font-size: 14px; color: var(--muted); }
+
+/* 全体の数字 */
+#totals { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; margin-top: 20px; }
+.stat { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 16px 20px; }
+.stat b { display: block; font-size: 34px; line-height: 42px; font-weight: 700; font-variant-numeric: tabular-nums; }
+.stat span { display: block; font-size: 14px; color: var(--muted); }
+.stat.live { border-color: var(--pass); }
+
+/* プロジェクト */
+#projects { display: flex; flex-direction: column; gap: 20px; margin-top: 12px; }
+.project { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); }
+.project.live { border-color: var(--line-strong); }
+.project > .head { display: flex; align-items: center; gap: 14px; padding: 18px 24px; flex-wrap: wrap; }
+.project h2 { margin: 0; font-size: 22px; line-height: 32px; font-weight: 700; }
+.tag { display: inline-flex; align-items: center; height: 28px; padding: 0 10px; border: 1px solid var(--line-strong); border-radius: var(--radius); font-size: 13px; white-space: nowrap; }
+.tag.live { border-color: var(--pass); color: var(--text); }
+.tag.off { border-color: var(--line); color: var(--muted); }
+.project .meta { font-size: 14px; color: var(--muted); white-space: nowrap; }
+
+/* 動いている実行 */
+.now { display: block; margin: 0 24px 18px; padding: 14px 16px; background: #000; border: 1px solid var(--pass); border-radius: var(--radius); }
+.now .line { display: flex; align-items: baseline; gap: 16px; }
+.now .goal { flex: 1 1 0; min-width: 0; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.now .clock { font-family: var(--mono); font-size: 14px; white-space: nowrap; }
+.bar { height: 4px; margin-top: 10px; background: var(--line); border-radius: var(--radius); overflow: hidden; }
+.bar i { display: block; height: 100%; width: 100%; background: var(--pass); transform-origin: 0 50%; }
+
+/* 起動していないとき */
+.down { margin: 0 24px 20px; font-size: 14px; color: var(--muted); }
+.down code { display: inline-block; margin-left: 8px; padding: 4px 10px; background: #000; border: 1px solid var(--line); border-radius: var(--radius); font-family: var(--mono); color: var(--text); user-select: all; }
+
+/* 実行の履歴 */
+/* 列の幅は、どのプロジェクトの表でも同じにする。 */
+table { width: 100%; border-collapse: collapse; font-size: 14px; table-layout: fixed; }
+th.c-when { width: 132px; }
+th.c-state { width: 110px; }
+th.c-num { width: 88px; }
+th.c-find { width: 300px; }
+th { text-align: left; font-weight: 500; color: var(--muted); padding: 8px 12px; border-top: 1px solid var(--line); white-space: nowrap; }
+td { padding: 0; border-top: 1px solid var(--line); }
+td a { display: block; padding: 10px 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+th:first-child, td:first-child a { padding-left: 24px; }
+th:last-child, td:last-child a { padding-right: 24px; }
+tr.run:hover td { background: #111; }
+td.goal { max-width: 0; }
+td.num a, th.num { text-align: right; font-variant-numeric: tabular-nums; font-family: var(--mono); }
+td.stops.has a { color: var(--stop); }
+.badge { display: inline-flex; align-items: center; height: 22px; padding: 0 7px; margin-right: 6px; border: 1px solid var(--line-strong); border-radius: var(--radius); font-size: 12px; color: var(--muted); }
+.badge.verified { background: var(--text); border-color: var(--text); color: #000; font-weight: 700; }
+.badge.review { border-color: var(--text); color: var(--text); }
+.empty { padding: 14px 24px 18px; font-size: 14px; color: var(--muted); border-top: 1px solid var(--line); }
+.more { padding: 10px 24px 14px; font-size: 13px; color: var(--muted); border-top: 1px solid var(--line); }
+
+@media (max-width: 900px) {
+  body { padding: 20px; }
+  #totals { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  th.opt, td.opt { display: none; }
+  td.goal { width: auto; }
+}

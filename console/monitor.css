@@ -1,0 +1,69 @@
+/* Yatimata モニター。ほかの画面と同じ決まり: 地は黒、面は #0A0A0A、角の丸みは 2px。
+   青は動いているもの・受信した電力。朱色はここでは使わない(「核が止めた」専用)。 */
+:root {
+  --bg: #000000;
+  --panel: #0A0A0A;
+  --line: #262626;
+  --line-strong: #5C5C5C;
+  --text: #EDEDED;
+  --muted: #A1A1A1;
+  --pass: #4C8DFF;
+  --radius: 2px;
+  --mono: 'JetBrains Mono', ui-monospace, 'SFMono-Regular', Menlo, monospace;
+  --sans: 'Inter', 'Noto Sans JP', system-ui, sans-serif;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; background: var(--bg); }
+body { color: var(--text); font-family: var(--sans); font-size: 16px; line-height: 26px; padding: 28px 64px 64px; max-width: 1560px; }
+a { color: inherit; text-decoration: none; }
+.grow { flex: 1 1 0; }
+.mono { font-family: var(--mono); }
+
+header { display: flex; align-items: center; gap: 16px; height: 56px; flex-wrap: wrap; }
+#logo { display: block; height: 24px; width: auto; image-rendering: pixelated; }
+.title { font-size: 22px; font-weight: 700; }
+.btn { display: inline-flex; align-items: center; height: 40px; padding: 0 18px; border: 0; border-radius: var(--radius); background: var(--text); color: #000; font: inherit; font-weight: 700; font-size: 15px; white-space: nowrap; cursor: pointer; }
+.btn.ghost { background: transparent; color: var(--text); border: 1px solid var(--line-strong); font-weight: 500; }
+.btn:disabled { opacity: .4; cursor: default; }
+.btn:focus-visible, a:focus-visible { outline: 2px solid var(--pass); outline-offset: 2px; }
+.tag { display: inline-flex; align-items: center; height: 28px; padding: 0 10px; border: 1px solid var(--line-strong); border-radius: var(--radius); font-size: 13px; white-space: nowrap; }
+.tag.live { border-color: var(--pass); }
+.tag.off { border-color: var(--line); color: var(--muted); }
+.tag:empty { display: none; }
+.note { margin: 8px 0 0; min-height: 22px; font-size: 14px; color: var(--muted); }
+.note.foot { margin-top: 20px; }
+
+/* 受信の状態(機材ごと) */
+#sources { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; margin-top: 16px; }
+.src { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 14px 18px; min-width: 0; }
+.src.ok { border-color: var(--pass); }
+.src b { display: block; font-size: 16px; }
+.src .st { display: block; font-size: 14px; color: var(--text); }
+.src .why { display: block; font-size: 13px; line-height: 20px; color: var(--muted); overflow-wrap: anywhere; }
+
+.panel { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); margin-top: 16px; min-width: 0; }
+.panel > .head { display: flex; align-items: baseline; gap: 14px; padding: 16px 20px 8px; flex-wrap: wrap; }
+.panel h2 { margin: 0; font-size: 18px; line-height: 28px; font-weight: 700; }
+.panel .meta { font-size: 13px; color: var(--muted); }
+#specWrap { padding: 0 20px; }
+#spec { display: block; width: 100%; height: 440px; }
+.legend { margin: 6px 20px 16px; font-size: 13px; line-height: 20px; color: var(--muted); }
+
+#lists { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+.scroll { max-height: 460px; overflow: auto; padding: 0 20px 16px; }
+table { width: 100%; border-collapse: collapse; font-size: 14px; line-height: 22px; }
+th { position: sticky; top: 0; background: var(--panel); text-align: left; font-weight: 500; color: var(--muted); font-size: 12px; padding: 6px 10px 6px 0; border-bottom: 1px solid var(--line); white-space: nowrap; }
+td { padding: 6px 10px 6px 0; border-bottom: 1px solid var(--line); vertical-align: top; white-space: nowrap; }
+td.name { white-space: normal; overflow-wrap: anywhere; max-width: 240px; }
+td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+td .id, td.id { font-family: var(--mono); font-size: 12px; color: var(--muted); white-space: nowrap; }
+tr.target td.name { font-weight: 700; }
+tr.old td { color: var(--muted); }
+.empty { padding: 16px 0 6px; font-size: 14px; color: var(--muted); white-space: normal; }
+.meter { display: inline-block; width: 56px; height: 6px; margin-right: 8px; background: var(--line); border-radius: var(--radius); vertical-align: middle; overflow: hidden; }
+.meter i { display: block; height: 100%; background: var(--pass); }
+
+@media (max-width: 1000px) {
+  body { padding: 20px; }
+  #sources, #lists { grid-template-columns: minmax(0, 1fr); }
+}

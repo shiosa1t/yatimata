@@ -1,0 +1,27 @@
+[package]
+name = "yatimata"
+version = "0.1.0"
+edition = "2021"
+description = "Yatimata: scope-enforcing harness for hardware security research"
+publish = false
+license = "Apache-2.0"
+
+[dependencies]
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+sha2 = "0.10"
+hmac = "0.12"
+hex = "0.4"
+libc = "0.2"
+getrandom = "0.2"
+anyhow = "1"
+ureq = { version = "2", features = ["json"] }
+# Sign in with ChatGPT の ID トークン検証(RS256)と PKCE。どちらも ureq の依存にすでに入っている。
+ring = "0.17"
+base64 = "0.22"
+
+[profile.release]
+opt-level = 2
+debug = 1

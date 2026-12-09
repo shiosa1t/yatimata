@@ -1,0 +1,93 @@
+# モデルの割り当て表。役割とモデルの対応は設計に固定せず、ここに分ける。
+# このファイルのハッシュが実行の記録に残る(実験のマニフェスト)。
+#
+# いまは Sign in with ChatGPT(ChatGPT プランの利用枠)で OpenAI のモデルを呼ぶ。
+#   ログイン:        sudo bin/yatimata login openai
+#   使えるモデル:    sudo bin/yatimata models openai
+# 認証情報はこのファイルに書かない。secrets/ に置かれ、Model Gateway のプロセスだけが読む。
+
+[roles]
+planner = ["gpt-planner"]
+worker = ["gpt-worker"]
+# 検証役には、発見側(作業役)と別の系統(family)のモデルが選ばれる。
+# いまは同じ提供元の別モデルを別系統として扱っている。提供元まで分けるなら、別の接続先を足すこと。
+verifier = ["gpt-verifier"]
+# 実行画面のアシスタント。記録を読んで画面を動かすだけで、機器には触れない。
+# この行を消すと、アシスタントはモデルを呼ばず、決まった応答だけで答える。予算は予備の枠(10%)から出る。
+assistant = ["gpt-assistant"]
+
+[[model]]
+id = "gpt-planner"
+provider = "openai_siwc"
+family = "openai-sol"
+# モデル名は、自分の契約で使えるものに書き換える(「はじめに」の画面からも変えられる)。
+api_model = "gpt-5.6-sol"
+max_data_class = "restricted"
+
+[[model]]
+id = "gpt-worker"
+provider = "openai_siwc"
+family = "openai-sol"
+api_model = "gpt-5.6-sol"
+max_data_class = "restricted"
+
+[[model]]
+id = "gpt-verifier"
+provider = "openai_siwc"
+family = "openai-astra"
+api_model = "gpt-6.2-astra"
+max_data_class = "restricted"
+
+[[model]]
+id = "gpt-assistant"
+provider = "openai_siwc"
+family = "openai-sol"
+api_model = "gpt-5.6-sol"
+max_data_class = "restricted"
+
+# ---- ほかの接続先の例(設計書 7.1 の割り当て) ----
+#
+# [roles]
+# planner = ["claude-mythos-5-2"]
+# worker = ["claude-opus-5-5", "gpt-worker"]     # 仕事ごとに半々で振り分けられる
+# verifier = ["claude-opus-5-5", "gpt-worker"]   # 発見側と別の系統が選ばれる
+#
+# [[model]]
+# id = "claude-mythos-5-2"
+# provider = "anthropic"
+# family = "anthropic"
+# endpoint = "https://api.anthropic.com/v1/messages"
+# auth_env = "ANTHROPIC_API_KEY"        # 短期トークンを使うなら auth_file と auth_scheme = "bearer"
+# max_data_class = "restricted"
+# context_tokens = 1000000
+# max_output_tokens = 16000
+# price_in_per_mtok = 8.0
+# price_out_per_mtok = 40.0
+#
+# [[model]]
+# id = "claude-opus-5-5"
+# provider = "anthropic"
+# family = "anthropic"
+# endpoint = "https://api.anthropic.com/v1/messages"
+# auth_env = "ANTHROPIC_API_KEY"
+# max_data_class = "restricted"
+# max_output_tokens = 16000
+# price_in_per_mtok = 4.0
+# price_out_per_mtok = 20.0
+#
+# [[model]]
+# id = "gpt-worker"                      # OpenAI 互換の接続先。api_model に実際のモデル名を書く
+# provider = "openai_compat"
+# family = "openai"
+# endpoint = "https://api.openai.com/v1/chat/completions"
+# api_model = "<モデル名>"
+# auth_env = "OPENAI_API_KEY"
+# max_data_class = "restricted"
+#
+# [[model]]
+# id = "local-dgx"                       # DGX Spark 上のローカルモデル。local_only のデータはここにしか行かない
+# provider = "openai_compat"
+# family = "local"
+# endpoint = "https://<DGX のホスト>/v1/chat/completions"
+# api_model = "<モデル名>"
+# max_data_class = "local_only"
