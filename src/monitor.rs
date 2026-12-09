@@ -1,41 +1,133 @@
-//! モニター: 登録した Wi-Fi アダプタと HackRF で受信し続け、いま見えている電波を画面に出す。
+//! Monitor: keeps receiving with the registered Wi-Fi adapter and HackRF and shows what is on the air right now.
 //!
-//! 実行(モデルの探索)とは別の、オペレーターのための表示。守ること:
-//! - 受信だけ。送信の操作はここに無い。
-//! - 受けるのは許可範囲の中だけ。周波数は `radio.sdr_rx_mhz`、Wi-Fi は `radio.channels`。
-//!   周辺の AP の一覧と BLE の広告は、許可範囲の `[monitor]` で許したときだけ。
-//!   許していなければ、Wi-Fi は許可範囲の BSSID のビーコンだけを見る。
-//! - 残すのは見出し(識別子・名前・強さ・回数)だけ。フレームや IQ の中身は読んだら捨て、
-//!   通信記録にも、モデルに渡すものにも入れない。一覧は核のメモリにだけあり、止めると消える。
-//! - 実行が動いているあいだは機材を実行に譲り、モニターは休む。
-//! - 始めた・止めたことはイベントとして記録に残す。
+//! A device-level service (`yatimata monitord`) that belongs to no project and runs apart from any kernel. Rules:
+//! - Receive only, and only within the ranges in `config/monitor.toml`. Listing nearby APs and decoding BLE
+//!   advertising are opt-in there; otherwise Wi-Fi shows only the BSSIDs listed as own APs.
+//! - Only headlines are kept (identifier, name, strength, count), in memory, until stop. Frame and IQ contents are dropped once read.
+//! - Devices are shared exclusively with the project kernels. While a kernel uses a device, the monitor pauses on it.
 
 use crate::ble;
-use crate::drivers::{hackrf, pcap, wifi};
-use crate::kernel::{device_state, Kernel};
-use crate::store::NewEvent;
+use crate::config::Config;
+use crate::drivers::{hackrf, pcap, wifi, DeviceRegistry};
 use crate::util;
-use anyhow::Result;
+use anyhow::{anyhow, bail, Context, Result};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, VecDeque};
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::io::AsRawFd;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// スペクトラムの履歴として持つ行数。
+// ---------- Settings (config/monitor.toml) ----------
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct WifiFile {
+    #[serde(default)]
+    channels: Vec<u32>,
+    /// List every AP heard, not only own ones.
+    #[serde(default)]
+    survey: bool,
+    /// BSSIDs of own APs. Marked in the list; with `survey = false`, the only ones shown.
+    #[serde(default)]
+    mine: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct SdrFile {
+    /// Frequency ranges that may be received (MHz, [low, high]).
+    #[serde(default)]
+    rx_mhz: Vec<[f64; 2]>,
+    #[serde(default)]
+    ble_adv: bool,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct MonitorFile {
+    #[serde(default)]
+    wifi: WifiFile,
+    #[serde(default)]
+    sdr: SdrFile,
+}
+
+/// What the monitor may receive. Written by the operator.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MonitorCfg {
+    pub channels: Vec<u32>,
+    pub survey: bool,
+    pub mine: Vec<String>,
+    pub rx_mhz: Vec<(f64, f64)>,
+    pub ble_adv: bool,
+}
+
+impl MonitorCfg {
+    pub fn parse(text: &str) -> Result<MonitorCfg> {
+        let f: MonitorFile = toml::from_str(text).context("monitor.toml is malformed")?;
+        if f.wifi.channels.len() > 40 || f.sdr.rx_mhz.len() > 8 || f.wifi.mine.len() > 64 {
+            bail!("too many entries in monitor.toml");
+        }
+        for ch in &f.wifi.channels {
+            if crate::scope::wifi_channel_mhz(*ch).is_none() {
+                bail!("wifi.channels has an unsupported channel: {ch}");
+            }
+        }
+        let mine = f.wifi.mine.iter().map(|m| util::normalize_mac(m).ok_or_else(|| anyhow!("wifi.mine: not a MAC address: {m:?}"))).collect::<Result<Vec<_>>>()?;
+        let mut rx = Vec::new();
+        for r in &f.sdr.rx_mhz {
+            if !(r[0].is_finite() && r[1].is_finite()) || r[0] <= 0.0 || r[1] <= r[0] || r[1] > 7250.0 {
+                bail!("sdr.rx_mhz has an invalid range: {r:?}");
+            }
+            rx.push((r[0], r[1]));
+        }
+        Ok(MonitorCfg { channels: f.wifi.channels, survey: f.wifi.survey, mine, rx_mhz: rx, ble_adv: f.sdr.ble_adv })
+    }
+
+    /// Without the file, a configuration that receives nothing.
+    pub fn load(path: &Path) -> Result<MonitorCfg> {
+        match std::fs::read_to_string(path) {
+            Ok(t) => Self::parse(&t),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(MonitorCfg::default()),
+            Err(e) => Err(anyhow!("cannot read {}: {e}", path.display())),
+        }
+    }
+
+    fn rf_allows(&self, lo: f64, hi: f64) -> bool {
+        self.rx_mhz.iter().any(|(a, b)| lo >= *a && hi <= *b)
+    }
+
+    fn is_mine(&self, bssid: &str) -> bool {
+        self.mine.iter().any(|x| x.eq_ignore_ascii_case(bssid))
+    }
+}
+
+/// Where the monitor settings live: next to the global devices file.
+pub fn config_path(cfg: &Config) -> PathBuf {
+    cfg.devices_path.with_file_name("monitor.toml")
+}
+
+/// Socket of the monitor service.
+pub fn socket_path(cfg: &Config) -> PathBuf {
+    cfg.kernel_socket().with_file_name("monitor.sock")
+}
+
 const SPECTRUM_ROWS: usize = 80;
-/// 一覧に持つ件数の上限と、見えなくなってから消すまでの時間。
+/// Maximum entries per list, and how long an entry stays after it was last seen.
 const MAX_ENTRIES: usize = 300;
 const FORGET_AFTER_MS: i64 = 180_000;
-/// 1 チャンネルに留まる時間。
 const WIFI_DWELL: Duration = Duration::from_millis(1300);
-/// BLE の受信: 4 Msps で 0.25 秒ぶん。
+/// BLE capture: 0.25 s at 4 Msps.
 const BLE_RATE: u32 = 4_000_000;
 const BLE_SAMPLES: u64 = 1_000_000;
 
 #[derive(Default, Clone)]
 struct Source {
-    /// "off"(使わない)/ "ok" / "paused"(譲っている)/ "error"
+    /// "off" (not used) / "ok" / "paused" (yielding the device) / "error"
     state: &'static str,
     detail: String,
     last_ok_ms: Option<i64>,
@@ -77,8 +169,17 @@ struct Inner {
     ble_no_addr: u64,
 }
 
-#[derive(Default)]
-pub struct Monitor {
+/// The monitor service. Devices and settings are re-read on every start.
+pub struct Service {
+    /// For the console's settings assistant: where the global model assignment and credentials are.
+    models_path: PathBuf,
+    cred_base: PathBuf,
+    assist_calls: Mutex<Vec<std::time::Instant>>,
+    base: PathBuf,
+    devices_path: PathBuf,
+    cfg_path: PathBuf,
+    /// Devices and settings used by the capture that is running now.
+    live: Mutex<Option<(Arc<DeviceRegistry>, Arc<MonitorCfg>)>>,
     inner: Mutex<Inner>,
 }
 
@@ -91,7 +192,20 @@ fn sleep_unless(cancel: &AtomicBool, ms: u64) {
     }
 }
 
-impl Monitor {
+/// Advertising channels that may be received: enabled, and with the whole captured band (centre ± half) inside a range.
+fn ble_channels(cfg: &MonitorCfg) -> Vec<(u8, u32)> {
+    if !cfg.ble_adv {
+        return Vec::new();
+    }
+    let half = BLE_RATE as f64 / 2e6;
+    ble::ADV_CHANNELS.iter().copied().filter(|(_, mhz)| cfg.rf_allows(*mhz as f64 - half, *mhz as f64 + half)).collect()
+}
+
+impl Service {
+    pub fn new(cfg: &Config) -> Service {
+        Service { models_path: cfg.models_path.clone(), cred_base: cfg.cred_base(), assist_calls: Mutex::new(Vec::new()), base: cfg.base.clone(), devices_path: cfg.devices_path.clone(), cfg_path: config_path(cfg), live: Mutex::new(None), inner: Mutex::new(Inner::default()) }
+    }
+
     fn set(&self, name: &'static str, state: &'static str, detail: impl Into<String>) {
         let mut g = self.inner.lock().unwrap();
         let s = g.sources.entry(name).or_default();
@@ -107,12 +221,12 @@ impl Monitor {
         self.inner.lock().unwrap().cancel.is_some()
     }
 
-    /// 止める。動いていなければ何もしない。受信中の道具は、機材ごとに止める。
-    pub fn stop(&self, k: &Kernel, by: &str) -> Result<bool> {
+    /// Stop. Does nothing when not running. Also stops capture tools in progress and removes the monitor interface.
+    pub fn stop(&self, by: &str) -> bool {
         let cancel = {
             let mut g = self.inner.lock().unwrap();
             let c = g.cancel.take();
-            // 一覧は残さない。
+            // The lists are not kept.
             g.aps.clear();
             g.ble.clear();
             g.rows.clear();
@@ -122,129 +236,169 @@ impl Monitor {
             g.ble_no_addr = 0;
             c
         };
-        match cancel {
-            Some(c) => {
-                c.store(true, Ordering::SeqCst);
-                k.emit(NewEvent::new(by, "monitor.stopped", json!({})))?;
-                Ok(true)
+        let Some(c) = cancel else { return false };
+        c.store(true, Ordering::SeqCst);
+        if let Some((devices, _)) = self.live.lock().unwrap().take() {
+            // Stop only our own capture tools (tools a kernel runs on the same device are left alone).
+            crate::drivers::proc::kill_all();
+            for kind in [wifi::KIND, hackrf::KIND] {
+                if let Some(d) = devices.first_of_kind(kind) {
+                    if let Some(_guard) = devices.try_lock(d.id()) {
+                        d.stop().ok();
+                    }
+                }
             }
-            None => Ok(false),
         }
+        eprintln!("[monitor] stopped (by {by})");
+        true
     }
-}
 
-/// 始める。すでに動いていれば何もしない。
-pub fn start(k: &Arc<Kernel>, by: &str) -> Result<bool> {
-    let sdr = k.devices.first_of_kind(hackrf::KIND).map(|d| d.id().to_string());
-    let wifi_dev = k.devices.first_of_kind(wifi::KIND).map(|d| d.id().to_string());
-    if sdr.is_none() && wifi_dev.is_none() {
-        anyhow::bail!("モニターに使える機材(Wi-Fi アダプタ、HackRF One)が登録されていない");
-    }
-    let cancel = Arc::new(AtomicBool::new(false));
-    {
-        let mut g = k.monitor.inner.lock().unwrap();
-        if g.cancel.is_some() {
+    /// Start. Does nothing when already running.
+    pub fn start(self: &Arc<Self>, by: &str) -> Result<bool> {
+        if self.running() {
             return Ok(false);
         }
-        g.cancel = Some(cancel.clone());
-        g.by = by.to_string();
-        g.started_utc_ns = util::utc_ns();
-        g.sources.clear();
+        let devices = Arc::new(DeviceRegistry::load(&self.devices_path, &self.base)?);
+        let cfg = Arc::new(MonitorCfg::load(&self.cfg_path)?);
+        let sdr = devices.first_of_kind(hackrf::KIND).map(|d| d.id().to_string());
+        let wifi_dev = devices.first_of_kind(wifi::KIND).map(|d| d.id().to_string());
+        if sdr.is_none() && wifi_dev.is_none() {
+            bail!("No monitor device (Wi-Fi adapter or HackRF One) is registered in global settings");
+        }
+        if cfg.channels.is_empty() && cfg.rx_mhz.is_empty() {
+            bail!("No monitor range (channels or frequencies) is set in global settings");
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        {
+            let mut g = self.inner.lock().unwrap();
+            if g.cancel.is_some() {
+                return Ok(false);
+            }
+            g.cancel = Some(cancel.clone());
+            g.by = by.to_string();
+            g.started_utc_ns = util::utc_ns();
+            g.sources.clear();
+        }
+        *self.live.lock().unwrap() = Some((devices.clone(), cfg.clone()));
+        eprintln!("[monitor] started (by {by}): channels {:?}, nearby APs {}, ranges {:?}, BLE advertising {}", cfg.channels, cfg.survey, cfg.rx_mhz, cfg.ble_adv);
+        match sdr {
+            Some(id) if !cfg.rx_mhz.is_empty() => {
+                self.set("sdr", "paused", "starting");
+                let ble_off = if !cfg.ble_adv {
+                    "BLE advertising is not enabled"
+                } else if ble_channels(&cfg).is_empty() {
+                    "no advertising channel (2402 / 2426 / 2480 MHz) is inside the ranges"
+                } else {
+                    "starting"
+                };
+                self.set("ble", if ble_channels(&cfg).is_empty() { "off" } else { "paused" }, ble_off);
+                let (me, d, c, x) = (self.clone(), devices.clone(), cfg.clone(), cancel.clone());
+                std::thread::spawn(move || sdr_loop(&me, &d, &c, &id, &x));
+            }
+            Some(_) => {
+                self.set("sdr", "off", "no frequency range set");
+                self.set("ble", "off", "no frequency range set");
+            }
+            None => {
+                self.set("sdr", "off", "no HackRF One registered");
+                self.set("ble", "off", "no HackRF One registered");
+            }
+        }
+        match wifi_dev {
+            Some(_) if cfg.channels.is_empty() => self.set("wifi", "off", "no channels set"),
+            Some(_) if !cfg.survey && cfg.mine.is_empty() => self.set("wifi", "off", "no own APs listed and the survey is off"),
+            Some(id) => {
+                self.set("wifi", "paused", "starting");
+                let (me, d, c) = (self.clone(), devices, cfg);
+                std::thread::spawn(move || wifi_loop(&me, &d, &c, &id, &cancel));
+            }
+            None => self.set("wifi", "off", "no Wi-Fi adapter registered"),
+        }
+        Ok(true)
     }
-    k.emit(NewEvent::new(
-        by,
-        "monitor.started",
-        json!({"wifi_survey": k.scope.monitor_wifi_survey, "ble_adv": k.scope.monitor_ble_adv,
-               "channels": k.scope.channels, "sdr_rx_mhz": k.scope.sdr_rx_mhz.iter().map(|(a, b)| json!([a, b])).collect::<Vec<_>>(),
-               "devices": [&sdr, &wifi_dev]}),
-    ))?;
-    let m = &k.monitor;
-    match sdr {
-        Some(id) if !k.scope.sdr_rx_mhz.is_empty() => {
-            m.set("sdr", "paused", "始めている");
-            m.set("ble", if ble_channels(k).is_empty() { "off" } else { "paused" }, ble_off_reason(k));
-            let (k2, c2) = (k.clone(), cancel.clone());
-            std::thread::spawn(move || sdr_loop(&k2, &id, &c2));
-        }
-        Some(_) => {
-            m.set("sdr", "off", "受信してよい周波数の範囲が許可範囲に無い");
-            m.set("ble", "off", "受信してよい周波数の範囲が許可範囲に無い");
-        }
-        None => {
-            m.set("sdr", "off", "HackRF One が登録されていない");
-            m.set("ble", "off", "HackRF One が登録されていない");
-        }
+
+    /// The shape handed to the console.
+    pub fn view(&self) -> Value {
+        // Show the current settings even while stopped.
+        let (devices, cfg) = match self.live.lock().unwrap().clone() {
+            Some(x) => x,
+            None => (
+                Arc::new(DeviceRegistry::load(&self.devices_path, &self.base).unwrap_or_else(|_| DeviceRegistry::empty())),
+                Arc::new(MonitorCfg::load(&self.cfg_path).unwrap_or_default()),
+            ),
+        };
+        let g = self.inner.lock().unwrap();
+        let now = util::mono_ms();
+        let src = |name: &str| -> Value {
+            match g.sources.get(name) {
+                Some(s) => json!({"state": s.state, "detail": s.detail, "ago_ms": s.last_ok_ms.map(|t| now - t), "cycles": s.cycles}),
+                None => json!({"state": "off", "detail": "", "ago_ms": null, "cycles": 0}),
+            }
+        };
+        let mut aps: Vec<Value> = g
+            .aps
+            .iter()
+            .map(|(b, a)| json!({"bssid": b, "ssid": a.ssid, "channel": a.channel, "signal_dbm": a.signal_dbm, "security": a.security,
+                                 "beacons": a.beacons, "ago_ms": now - a.last_ms, "target": cfg.is_mine(b)}))
+            .collect();
+        aps.sort_by_key(|a| (!a["target"].as_bool().unwrap_or(false), -a["signal_dbm"].as_i64().unwrap_or(-200)));
+        let mut bles: Vec<Value> = g
+            .ble
+            .iter()
+            .map(|(addr, d)| json!({"addr": addr, "random": d.random, "name": d.name, "pdu": ble::pdu_name(d.pdu_type), "power_dbfs": (d.power_dbfs as f64 * 10.0).round() / 10.0,
+                                    "channel": d.channel, "packets": d.packets, "ago_ms": now - d.last_ms}))
+            .collect();
+        bles.sort_by(|a, b| b["power_dbfs"].as_f64().partial_cmp(&a["power_dbfs"].as_f64()).unwrap_or(std::cmp::Ordering::Equal));
+        let has = |kind: &str| devices.first_of_kind(kind).is_some();
+        json!({
+            "running": g.cancel.is_some(),
+            "by": g.by,
+            "started_utc_ns": if g.cancel.is_some() { json!(g.started_utc_ns) } else { Value::Null },
+            "allowed": {
+                "wifi_survey": cfg.survey,
+                "ble_adv": cfg.ble_adv,
+                "channels": cfg.channels,
+                "bssid": cfg.mine,
+                "sdr_rx_mhz": cfg.rx_mhz.iter().map(|(a, b)| json!([a, b])).collect::<Vec<_>>(),
+                "ble_channels": ble_channels(&cfg).iter().map(|(c, f)| json!({"channel": c, "mhz": f})).collect::<Vec<_>>(),
+                "wifi_marks": cfg.channels.iter().filter_map(|c| crate::scope::wifi_channel_mhz(*c).map(|f| json!({"channel": c, "mhz": f}))).collect::<Vec<_>>(),
+                "devices": {"wifi": has(wifi::KIND), "sdr": has(hackrf::KIND)},
+            },
+            "sources": {"sdr": src("sdr"), "wifi": src("wifi"), "ble": src("ble")},
+            "spectrum": {
+                "freqs_mhz": g.freqs_hz.iter().map(|f| *f as f64 / 1e6).collect::<Vec<_>>(),
+                "rows": g.rows.iter().map(|(t, r)| json!({"t_ms": t, "db": r})).collect::<Vec<_>>(),
+            },
+            "aps": aps,
+            "ble": bles,
+            "ble_packets": g.ble_packets,
+            "ble_no_addr": g.ble_no_addr,
+        })
     }
-    match wifi_dev {
-        Some(_) if k.scope.channels.is_empty() => m.set("wifi", "off", "受信してよいチャンネルが許可範囲に無い"),
-        Some(_) if !k.scope.monitor_wifi_survey && k.scope.bssid.is_empty() => m.set("wifi", "off", "許可範囲に BSSID が無く、周辺の一覧も許していない"),
-        Some(id) => {
-            m.set("wifi", "paused", "始めている");
-            let (k2, c2) = (k.clone(), cancel);
-            std::thread::spawn(move || wifi_loop(&k2, &id, &c2));
-        }
-        None => m.set("wifi", "off", "Wi-Fi アダプタが登録されていない"),
-    }
-    Ok(true)
 }
 
-/// 受けてよい広告チャンネル。許しがあり、受ける帯域(中心 ± 半分)ごと許可範囲に入っているものだけ。
-fn ble_channels(k: &Kernel) -> Vec<(u8, u32)> {
-    if !k.scope.monitor_ble_adv {
-        return Vec::new();
-    }
-    let half = BLE_RATE as f64 / 2e6;
-    ble::ADV_CHANNELS.iter().copied().filter(|(_, mhz)| k.scope.rf_allows(*mhz as f64 - half, *mhz as f64 + half)).collect()
-}
-
-fn ble_off_reason(k: &Kernel) -> &'static str {
-    if !k.scope.monitor_ble_adv {
-        "許可範囲で BLE の広告を許していない([monitor] ble_adv)"
-    } else if ble_channels(k).is_empty() {
-        "広告チャンネル(2402 / 2426 / 2480 MHz)が、受信してよい周波数の範囲に入っていない"
-    } else {
-        "始めている"
-    }
-}
-
-/// 譲る理由があればそれを返す。
-fn yield_reason(k: &Kernel, dev: &str) -> Option<&'static str> {
-    if k.active_run_id().is_some() {
-        Some("実行が動いているあいだは、機材を実行に譲る")
-    } else if k.device_state(dev) != device_state::OK {
-        Some("機材が確認待ち(device recheck が要る)")
-    } else {
-        None
-    }
-}
-
-fn sdr_loop(k: &Arc<Kernel>, dev_id: &str, cancel: &AtomicBool) {
-    let m = &k.monitor;
-    let ble_ch = ble_channels(k);
+fn sdr_loop(m: &Service, devices: &DeviceRegistry, cfg: &MonitorCfg, dev_id: &str, cancel: &AtomicBool) {
+    let ble_ch = ble_channels(cfg);
     let mut turn = 0usize;
     while !cancel.load(Ordering::SeqCst) {
-        if let Some(why) = yield_reason(k, dev_id) {
-            m.set("sdr", "paused", why);
+        // While a project kernel is using the same device, pause instead of waiting.
+        let Some(guard) = devices.try_lock(dev_id) else {
+            m.set("sdr", "paused", "device in use by a project");
             if !ble_ch.is_empty() {
-                m.set("ble", "paused", why);
+                m.set("ble", "paused", "device in use by a project");
             }
-            sleep_unless(cancel, 1000);
-            continue;
-        }
-        let Some(guard) = k.devices.try_lock(dev_id) else {
-            m.set("sdr", "paused", "機材をほかの操作が使っている");
             sleep_unless(cancel, 500);
             continue;
         };
-        let Some(dev) = k.devices.downcast::<hackrf::HackRf>(dev_id) else {
-            m.set("sdr", "off", "模擬の機材ではモニターは動かない");
-            m.set("ble", "off", "模擬の機材ではモニターは動かない");
+        let Some(dev) = devices.downcast::<hackrf::HackRf>(dev_id) else {
+            m.set("sdr", "off", "simulated device");
+            m.set("ble", "off", "simulated device");
             return;
         };
-        // 掃引。範囲ごとに受け、1 本の軸にまとめる。
+        // The ranges are merged onto one axis.
         let mut bins: Vec<(f64, f64)> = Vec::new();
         let mut err = None;
-        for (lo, hi) in &k.scope.sdr_rx_mhz {
+        for (lo, hi) in &cfg.rx_mhz {
             match hackrf::monitor_sweep(dev, lo * 1e6, hi * 1e6, cancel) {
                 Ok(b) => bins.extend(b),
                 Err(e) => err = Some(format!("{e:#}")),
@@ -254,7 +408,7 @@ fn sdr_loop(k: &Arc<Kernel>, dev_id: &str, cancel: &AtomicBool) {
             break;
         }
         if bins.is_empty() {
-            m.set("sdr", "error", err.unwrap_or_else(|| "掃引から何も読めなかった".into()));
+            m.set("sdr", "error", err.unwrap_or_else(|| "the sweep returned nothing".into()));
         } else {
             bins.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
             let freqs: Vec<i64> = bins.iter().map(|b| b.0 as i64).collect();
@@ -273,7 +427,7 @@ fn sdr_loop(k: &Arc<Kernel>, dev_id: &str, cancel: &AtomicBool) {
             drop(g);
             m.set("sdr", "ok", "");
         }
-        // BLE の広告。1 周につき 1 チャンネルずつ回る。
+        // BLE advertising: one channel per cycle.
         if !ble_ch.is_empty() && !cancel.load(Ordering::SeqCst) {
             let (ch, mhz) = ble_ch[turn % ble_ch.len()];
             turn += 1;
@@ -308,7 +462,11 @@ fn sdr_loop(k: &Arc<Kernel>, dev_id: &str, cancel: &AtomicBool) {
                     drop(g);
                     m.set("ble", "ok", "");
                 }
-                Err(e) => m.set("ble", "error", format!("{e:#}")),
+                Err(e) => {
+                    if !cancel.load(Ordering::SeqCst) {
+                        m.set("ble", "error", format!("{e:#}"));
+                    }
+                }
             }
         }
         drop(guard);
@@ -316,27 +474,21 @@ fn sdr_loop(k: &Arc<Kernel>, dev_id: &str, cancel: &AtomicBool) {
     }
 }
 
-fn wifi_loop(k: &Arc<Kernel>, dev_id: &str, cancel: &AtomicBool) {
-    let m = &k.monitor;
-    let survey = k.scope.monitor_wifi_survey;
-    let only: Option<&[String]> = if survey { None } else { Some(&k.scope.bssid) };
+fn wifi_loop(m: &Service, devices: &DeviceRegistry, cfg: &MonitorCfg, dev_id: &str, cancel: &AtomicBool) {
+    let survey = cfg.survey;
+    let only: Option<&[String]> = if survey { None } else { Some(&cfg.mine) };
     let mut turn = 0usize;
     while !cancel.load(Ordering::SeqCst) {
-        if let Some(why) = yield_reason(k, dev_id) {
-            m.set("wifi", "paused", why);
-            sleep_unless(cancel, 1000);
-            continue;
-        }
-        let Some(guard) = k.devices.try_lock(dev_id) else {
-            m.set("wifi", "paused", "機材をほかの操作が使っている");
+        let Some(guard) = devices.try_lock(dev_id) else {
+            m.set("wifi", "paused", "device in use by a project");
             sleep_unless(cancel, 500);
             continue;
         };
-        let Some(dev) = k.devices.downcast::<wifi::WifiAdapter>(dev_id) else {
-            m.set("wifi", "off", "模擬の機材ではモニターは動かない");
+        let Some(dev) = devices.downcast::<wifi::WifiAdapter>(dev_id) else {
+            m.set("wifi", "off", "simulated device");
             return;
         };
-        let channel = k.scope.channels[turn % k.scope.channels.len()];
+        let channel = cfg.channels[turn % cfg.channels.len()];
         turn += 1;
         let got = wifi::survey(dev, channel, WIFI_DWELL, only, cancel).and_then(|d| pcap::beacons(&d));
         drop(guard);
@@ -346,8 +498,8 @@ fn wifi_loop(k: &Arc<Kernel>, dev_id: &str, cancel: &AtomicBool) {
                 let mut g = m.inner.lock().unwrap();
                 if g.cancel.is_some() {
                     for b in list {
-                        // 許していないときは、フィルタに加えてここでも、許可範囲の BSSID だけを残す。
-                        if !survey && !k.scope.bssid.iter().any(|x| x.eq_ignore_ascii_case(&b.bssid)) {
+                        // When the survey is off, keep only own APs here as well as in the capture filter.
+                        if !survey && !cfg.is_mine(&b.bssid) {
                             continue;
                         }
                         if g.aps.len() >= MAX_ENTRIES && !g.aps.contains_key(&b.bssid) {
@@ -357,7 +509,7 @@ fn wifi_loop(k: &Arc<Kernel>, dev_id: &str, cancel: &AtomicBool) {
                         e.beacons += 1;
                         e.last_ms = now;
                         e.security = b.security;
-                        // となりのチャンネルから漏れて聞こえることがある。名乗っているチャンネルを優先する。
+                        // A beacon can leak in from a neighbouring channel. Prefer the channel it announces.
                         e.channel = b.channel.or(Some(channel));
                         if b.signal_dbm.is_some() {
                             e.signal_dbm = b.signal_dbm;
@@ -382,55 +534,134 @@ fn wifi_loop(k: &Arc<Kernel>, dev_id: &str, cancel: &AtomicBool) {
     }
 }
 
-/// 画面に渡す形。
-pub fn view(k: &Kernel) -> Value {
-    let g = k.monitor.inner.lock().unwrap();
-    let now = util::mono_ms();
-    let src = |name: &str| -> Value {
-        match g.sources.get(name) {
-            Some(s) => json!({"state": s.state, "detail": s.detail, "ago_ms": s.last_ok_ms.map(|t| now - t), "cycles": s.cycles}),
-            None => json!({"state": "off", "detail": "", "ago_ms": null, "cycles": 0}),
-        }
+// ---------- Service (yatimata monitord) ----------
+
+fn peer_uid(s: &UnixStream) -> Option<u32> {
+    let mut cred = libc::ucred { pid: 0, uid: 0, gid: 0 };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: cred and len are valid for writes and correctly sized.
+    let rc = unsafe { libc::getsockopt(s.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED, &mut cred as *mut _ as *mut libc::c_void, &mut len) };
+    (rc == 0).then_some(cred.uid)
+}
+
+/// Answer one request. Only operators may call (root, the user running this service, `[operator] uids`).
+pub fn dispatch(svc: &Arc<Service>, operators: &[u32], method: &str, params: &Value, uid: Option<u32>) -> Result<Value> {
+    let by = match uid {
+        Some(u) if operators.contains(&u) => format!("operator(uid={u})"),
+        _ => bail!("operators only"),
     };
-    let in_scope = |b: &str| k.scope.bssid.iter().any(|x| x.eq_ignore_ascii_case(b));
-    let mut aps: Vec<Value> = g
-        .aps
-        .iter()
-        .map(|(b, a)| json!({"bssid": b, "ssid": a.ssid, "channel": a.channel, "signal_dbm": a.signal_dbm, "security": a.security,
-                             "beacons": a.beacons, "ago_ms": now - a.last_ms, "target": in_scope(b)}))
-        .collect();
-    aps.sort_by_key(|a| (!a["target"].as_bool().unwrap_or(false), -a["signal_dbm"].as_i64().unwrap_or(-200)));
-    let mut bles: Vec<Value> = g
-        .ble
-        .iter()
-        .map(|(addr, d)| json!({"addr": addr, "random": d.random, "name": d.name, "pdu": ble::pdu_name(d.pdu_type), "power_dbfs": (d.power_dbfs as f64 * 10.0).round() / 10.0,
-                                "channel": d.channel, "packets": d.packets, "ago_ms": now - d.last_ms}))
-        .collect();
-    bles.sort_by(|a, b| b["power_dbfs"].as_f64().partial_cmp(&a["power_dbfs"].as_f64()).unwrap_or(std::cmp::Ordering::Equal));
-    let has = |kind: &str| k.devices.first_of_kind(kind).is_some();
-    json!({
-        "running": g.cancel.is_some(),
-        "by": g.by,
-        "started_utc_ns": if g.cancel.is_some() { json!(g.started_utc_ns) } else { Value::Null },
-        "active_run": k.active_run_id(),
-        "allowed": {
-            "wifi_survey": k.scope.monitor_wifi_survey,
-            "ble_adv": k.scope.monitor_ble_adv,
-            "channels": k.scope.channels,
-            "bssid": k.scope.bssid,
-            "sdr_rx_mhz": k.scope.sdr_rx_mhz.iter().map(|(a, b)| json!([a, b])).collect::<Vec<_>>(),
-            "ble_channels": ble_channels(k).iter().map(|(c, f)| json!({"channel": c, "mhz": f})).collect::<Vec<_>>(),
-            "wifi_marks": k.scope.channels.iter().filter_map(|c| crate::scope::wifi_channel_mhz(*c).map(|f| json!({"channel": c, "mhz": f}))).collect::<Vec<_>>(),
-            "devices": {"wifi": has(wifi::KIND), "sdr": has(hackrf::KIND)},
-        },
-        "sources": {"sdr": src("sdr"), "wifi": src("wifi"), "ble": src("ble")},
-        "spectrum": {
-            "freqs_mhz": g.freqs_hz.iter().map(|f| *f as f64 / 1e6).collect::<Vec<_>>(),
-            "rows": g.rows.iter().map(|(t, r)| json!({"t_ms": t, "db": r})).collect::<Vec<_>>(),
-        },
-        "aps": aps,
-        "ble": bles,
-        "ble_packets": g.ble_packets,
-        "ble_no_addr": g.ble_no_addr,
-    })
+    match method {
+        "monitor.view" => Ok(svc.view()),
+        "monitor.start" => Ok(json!({"started": svc.start(&by)?, "running": true})),
+        "monitor.stop" => Ok(json!({"stopped": svc.stop(&by), "running": false})),
+        // The settings assistant of the console. This service holds the credentials (it runs as root);
+        // the console does not. At most 30 calls per 10 minutes.
+        "assist.call" => {
+            {
+                let mut recent = svc.assist_calls.lock().unwrap();
+                let now = std::time::Instant::now();
+                recent.retain(|t| now.duration_since(*t) < Duration::from_secs(600));
+                if recent.len() >= 30 {
+                    bail!("too many assistant calls; try again in a few minutes");
+                }
+                recent.push(now);
+            }
+            let r = crate::gateway::host_assistant_call(&svc.models_path, &svc.cred_base, params);
+            match &r {
+                Ok(v) => eprintln!("[assist] model call by {by}: {} tokens, {}", v["tokens"], v["stop_reason"].as_str().unwrap_or("")),
+                Err(e) => eprintln!("[assist] model call by {by} failed: {e:#}"),
+            }
+            r
+        }
+        other => bail!("unknown method: {other}"),
+    }
+}
+
+/// Run the monitor service. Listens until `stop` is set.
+pub fn serve(cfg: &Config, stop: &AtomicBool) -> Result<()> {
+    crate::drivers::proc::set_active_dir(&cfg.run_dir.join("monitor-active"));
+    let svc = Arc::new(Service::new(cfg));
+    // SAFETY: geteuid is a query without side effects.
+    let mut operators = vec![0, unsafe { libc::geteuid() }];
+    operators.extend(cfg.operator_uids.iter().copied());
+    let path = socket_path(cfg);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::remove_file(&path).ok();
+    let listener = UnixListener::bind(&path).with_context(|| format!("cannot create socket {}", path.display()))?;
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666))?;
+    listener.set_nonblocking(true)?;
+    eprintln!("[monitor] listening on {} (settings {})", path.display(), svc.cfg_path.display());
+    while !stop.load(Ordering::SeqCst) {
+        match listener.accept() {
+            Ok((s, _)) => {
+                s.set_nonblocking(false).ok();
+                let (svc, operators) = (svc.clone(), operators.clone());
+                std::thread::spawn(move || {
+                    let uid = peer_uid(&s);
+                    let Ok(mut w) = s.try_clone() else { return };
+                    let mut line = String::new();
+                    if BufReader::new(std::io::Read::take(s, 512 << 10)).read_line(&mut line).is_err() {
+                        return;
+                    }
+                    let reply = match serde_json::from_str::<Value>(&line) {
+                        Ok(req) => match dispatch(&svc, &operators, req["method"].as_str().unwrap_or(""), &req["params"], uid) {
+                            Ok(v) => json!({"ok": true, "result": v}),
+                            Err(e) => json!({"ok": false, "error": format!("{e:#}")}),
+                        },
+                        Err(e) => json!({"ok": false, "error": format!("not valid JSON: {e}")}),
+                    };
+                    let _ = w.write_all(format!("{reply}\n").as_bytes());
+                });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(50)),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    // Before exiting, stop receiving and put the devices back.
+    svc.stop("shutdown");
+    std::fs::remove_file(&path).ok();
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn monitor_settings_are_validated_and_default_to_nothing() {
+        let c = MonitorCfg::parse("[wifi]\nchannels = [1, 6, 11]\nsurvey = true\nmine = [\"aa:bb:cc:dd:ee:01\"]\n[sdr]\nrx_mhz = [[2400.0, 2483.5]]\nble_adv = true\n").unwrap();
+        assert_eq!((c.channels.clone(), c.survey, c.ble_adv), (vec![1, 6, 11], true, true));
+        assert!(c.is_mine("AA:BB:CC:DD:EE:01") && !c.is_mine("AA:BB:CC:DD:EE:02"));
+        assert_eq!(ble_channels(&c).len(), 3);
+        let narrow = MonitorCfg::parse("[sdr]\nrx_mhz = [[2420.0, 2440.0]]\nble_adv = true\n").unwrap();
+        assert_eq!(ble_channels(&narrow), vec![(38, 2426)]);
+        assert!(ble_channels(&MonitorCfg::parse("[sdr]\nrx_mhz = [[2400.0, 2483.5]]\n").unwrap()).is_empty(), "not decoded unless enabled");
+        assert_eq!(MonitorCfg::parse("").unwrap(), MonitorCfg::default());
+        assert_eq!(MonitorCfg::load(Path::new("/nonexistent/monitor.toml")).unwrap(), MonitorCfg::default());
+        for bad in ["[wifi]\nchannels = [200]\n", "[sdr]\nrx_mhz = [[2483.5, 2400.0]]\n", "[wifi]\nmine = [\"nope\"]\n", "[wifi]\nall = true\n"] {
+            assert!(MonitorCfg::parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn only_operators_may_drive_the_monitor_and_it_needs_devices_and_ranges() {
+        let dir = std::env::temp_dir().join(format!("yati-monitor-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("config")).unwrap();
+        let cfg = Config::parse("", &dir).unwrap();
+        let svc = Arc::new(Service::new(&cfg));
+        assert!(dispatch(&svc, &[0, 1000], "monitor.view", &Value::Null, Some(1234)).is_err());
+        assert!(dispatch(&svc, &[0, 1000], "monitor.start", &Value::Null, None).is_err());
+        let v = dispatch(&svc, &[0, 1000], "monitor.view", &Value::Null, Some(1000)).unwrap();
+        assert_eq!((v["running"].as_bool(), v["allowed"]["devices"]["wifi"].as_bool()), (Some(false), Some(false)));
+        assert!(dispatch(&svc, &[0, 1000], "monitor.start", &Value::Null, Some(1000)).is_err());
+        std::fs::write(dir.join("config/devices.toml"), "[[device]]\nid = \"sdr0\"\nkind = \"hackrf\"\n").unwrap();
+        let e = dispatch(&svc, &[0, 1000], "monitor.start", &Value::Null, Some(1000)).unwrap_err().to_string();
+        assert!(e.contains("range"), "{e}");
+        assert!(!svc.running());
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }

@@ -1,5 +1,5 @@
-/* Yatimata モニター。ほかの画面と同じ決まり: 地は黒、面は #0A0A0A、角の丸みは 2px。
-   青は動いているもの・受信した電力。朱色はここでは使わない(「核が止めた」専用)。 */
+/* Yatimata monitor. Same rules as the other pages: black ground, #0A0A0A panels, corner radius 2px.
+   Blue is for what is running and for received power. Vermilion is not used here (it is reserved for "blocked by the kernel"). */
 :root {
   --bg: #000000;
   --panel: #0A0A0A;
@@ -20,7 +20,8 @@ a { color: inherit; text-decoration: none; }
 .mono { font-family: var(--mono); }
 
 header { display: flex; align-items: center; gap: 16px; height: 56px; flex-wrap: wrap; }
-#logo { display: block; height: 24px; width: auto; image-rendering: pixelated; }
+/* The wordmark sits in the lower two thirds of the logo image; raise it 4px to line up with the text beside it. */
+#logo { display: block; height: 24px; width: auto; image-rendering: pixelated; transform: translateY(-4px); }
 .title { font-size: 22px; font-weight: 700; }
 .btn { display: inline-flex; align-items: center; height: 40px; padding: 0 18px; border: 0; border-radius: var(--radius); background: var(--text); color: #000; font: inherit; font-weight: 700; font-size: 15px; white-space: nowrap; cursor: pointer; }
 .btn.ghost { background: transparent; color: var(--text); border: 1px solid var(--line-strong); font-weight: 500; }
@@ -33,7 +34,7 @@ header { display: flex; align-items: center; gap: 16px; height: 56px; flex-wrap:
 .note { margin: 8px 0 0; min-height: 22px; font-size: 14px; color: var(--muted); }
 .note.foot { margin-top: 20px; }
 
-/* 受信の状態(機材ごと) */
+/* Receiver status (per source) */
 #sources { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; margin-top: 16px; }
 .src { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 14px 18px; min-width: 0; }
 .src.ok { border-color: var(--pass); }
@@ -67,3 +68,5 @@ tr.old td { color: var(--muted); }
   body { padding: 20px; }
   #sources, #lists { grid-template-columns: minmax(0, 1fr); }
 }
+
+.title .ico { width: 20px; height: 20px; margin-right: 8px; vertical-align: -3px; }

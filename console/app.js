@@ -1,26 +1,24 @@
-// Yatimata Console の動き。
-// 画面の状態は state の 3 つだけ: focus(口や種類での絞り込み)、win(時間帯)、finding(開いている発見)。
-// 発見の一覧、図の部品、時系列のバー、アシスタントは、どれもこの 3 つを書き換えるだけで画面を動かす。
-// 記録は /api/view から読む。画面から出せる書き込みは「すべて停止」と、アシスタントへの質問だけ。
+// Yatimata Console: the run screen.
+// The whole screen state is three values in `state`: focus (filter by interface or kind), win (time window) and
+// finding (the opened finding). The findings list, the diagram, the timeline and the assistant change only these.
+// Records are read from /api/view. The only requests this page sends are Stop all and questions to the assistant.
 (function () {
   'use strict';
   var TOKEN = document.querySelector('meta[name="yatimata-token"]').content;
-  var V = null;          // 記録から組み立てた表示用のデータ(/api/view)
-  var seenAt = 0;        // V を受け取った時刻(performance.now)
-  var down = false;      // 核に届かない
-  // 開いているプロジェクト。お試し(demo/)のときは、案内の文言を変える。
+  var V = null;          // view model built from the records (/api/view)
+  var seenAt = 0;        // when V arrived (performance.now)
+  var down = false;      // the kernel cannot be reached
   var meta = function (n) { var m = document.querySelector('meta[name="' + n + '"]'); return m ? m.content : ''; };
   var DEMO = meta('yatimata-demo') === '1';
   var PROJECT = meta('yatimata-project');
-  var DOWN_MSG = DEMO ? 'お試しは起動していません。この機械の端末で demo/up.sh を打つと始まります。' : '核に届きません。表示は最後に読めた記録です。';
+  var DOWN_MSG = 'Not running. Showing the last records read.';
   var state = { focus: null, win: null, finding: null, msgs: [] };
-  var T = { unit: 1, cols: 60, per: 1 };   // 時系列の刻み
-  // ?run=<実行の番号> で過去の実行を開ける。指定がなければ、動いている実行か最後の実行。
+  var T = { unit: 1, cols: 60, per: 1 };   // timeline scale
+  // ?run=<run id> opens a past run. Without it: the active run, or else the last one.
   var RUN = (function () { var m = /[?&]run=([A-Za-z0-9._-]+)/.exec(location.search); return m ? '?run=' + m[1] : ''; })();
 
   var RGB = { pass: '76,141,255', stop: '232,71,46', manual: '237,237,237', fail: '92,92,92' };
-  var NAMES = { stop: '止めた', manual: '手作業', fail: '失敗' };
-  var STATUS = { running: '実行中', stopped: '停止', done: '完了', completed: '完了', failed: '失敗' };
+  var NAMES = { stop: 'Blocked', manual: 'Manual', fail: 'Failed' };
   var SVG = 'http://www.w3.org/2000/svg';
   var $ = function (id) { return document.getElementById(id); };
   function el(tag, cls, text) {
@@ -31,7 +29,6 @@
   }
   function pad(n) { return n < 10 ? '0' + n : String(n); }
 
-  // ---- 記録の見方 ----
   function events() { return V ? V.events : []; }
   function minuteOf(e) { return Math.floor(e.t / 60000); }
   function reached(e) { return e.r === 'pass' || e.r === 'manual'; }
@@ -70,7 +67,7 @@
   function targetById(id) { return V ? V.targets.filter(function (t) { return t.id === id; })[0] : null; }
   function findingById(id) { return V ? V.findings.filter(function (f) { return f.id === id; })[0] : null; }
   function focusName(focus) {
-    if (!focus) return '全体';
+    if (!focus) return 'All';
     if (NAMES[focus]) return NAMES[focus];
     var x = focus.indexOf('dev:') === 0 ? ifaceById(focus.slice(4)) : targetById(focus.slice(6));
     return x ? x.name : focus;
@@ -78,18 +75,18 @@
   function set(patch) { Object.keys(patch).forEach(function (k) { state[k] = patch[k]; }); render(); }
   function toggleFocus(f) { set({ focus: state.focus === f ? null : f, finding: null }); }
 
-  // ---- 記録が変わるたびに組み直すもの ----
+  // Rebuilt whenever the records change.
   function build() {
     var run = V.run;
-    $('runId').textContent = run ? run.id : '実行なし';
+    $('runId').textContent = run ? run.id : 'No run';
     $('runId').title = run ? run.goal : '';
-    $('ceiling').textContent = V.ceiling.label;
+    $('ceiling').textContent = 'Scope: ' + V.ceiling.label;
     $('hostName').textContent = V.host.name;
     var jc = V.jobCounts || {}, total = 0;
     Object.keys(jc).forEach(function (k) { total += jc[k]; });
-    $('jobLine').textContent = total ? '　仕事 ' + ((jc.done || 0) + (jc.exhausted || 0)) + ' / ' + total : '';
+    $('jobLine').textContent = total ? ' · Jobs ' + ((jc.done || 0) + (jc.exhausted || 0)) + ' / ' + total : '';
 
-    // 左: 口
+    // Left: interfaces
     var ifs = $('ifs');
     ifs.textContent = '';
     ifs.className = 'abs' + (V.host.interfaces.length <= 3 ? ' few' : '');
@@ -101,27 +98,28 @@
       name.appendChild(el('span', 'n'));
       name.appendChild(document.createTextNode(it.name));
       b.appendChild(name);
-      b.appendChild(el('span', 'mono', it.detail + (it.state && it.state !== 'ok' ? '　' + it.state : '')));
+      b.appendChild(el('span', 'mono', it.detail + (it.state && it.state !== 'ok' ? ' · ' + it.state : '')));
       b.addEventListener('click', function () { toggleFocus('dev:' + it.id); });
       ifs.appendChild(b);
     });
 
-    // 中央: 検査対象
+    // Centre: targets
     var box = $('targets');
     box.textContent = '';
     var roomy = !V.subject && V.targets.filter(function (t) { return t.role !== 'band'; }).length <= 2 && V.targets.length <= 3;
-    // 対象がどれも 1 台の機器の面であるとき、その機器の名前を列の見出しに 1 回だけ出す。
+    // When every target is a surface of one device, show that device's name once, as the column heading.
+    box.classList.toggle('framed', !!V.subject);
     if (V.subject) {
       var hd = el('div', 'subject');
       hd.appendChild(el('span', 'label', V.subject.label));
       hd.appendChild(el('span', 'name', V.subject.name));
       box.appendChild(hd);
     }
-    // 枠が多いときは詰めて、上の帯や下の時間軸にはみ出さないようにする。
+    // With many cards, pack them tighter so they do not run into the top band or the timeline.
     var dense = V.targets.length > 4;
     box.classList.toggle('dense', dense);
     V.targets.forEach(function (t) {
-      // 受信してよい帯域は検査対象ではないので、別の見た目にする。
+      // A receive band is not a target, so it gets a different look.
       var later = t.role === 'later';
       var b = el('button', 'card target dim' + (t.role === 'band' ? ' band' : later ? ' later' : roomy ? ' main' : ''));
       b.type = 'button';
@@ -135,12 +133,15 @@
       box.appendChild(b);
     });
 
-    // 右: 発見
+    nowPanel();
+    quotaPanel();
+
+    // Right: findings
     var list = $('findings');
     var top = list.scrollTop;
     list.textContent = '';
     $('nFindings').textContent = V.findings.length;
-    if (!V.findings.length) list.appendChild(el('div', 'empty', run ? 'まだありません' : '実行がありません'));
+    if (!V.findings.length) list.appendChild(el('div', 'empty', run ? 'None yet' : 'No run'));
     V.findings.forEach(function (f) {
       var b = el('button', 'finding');
       b.type = 'button';
@@ -151,7 +152,7 @@
       var body = el('span');
       body.appendChild(el('span', 'title', f.title));
       var t = targetById(f.asset);
-      body.appendChild(el('span', 'where', (t ? t.name : f.asset) + '　' + clockAt(Math.floor(f.t / 60000))));
+      body.appendChild(el('span', 'where', (t ? t.name : f.asset) + ' · ' + clockAt(Math.floor(f.t / 60000))));
       b.appendChild(sev);
       b.appendChild(body);
       b.addEventListener('click', function () {
@@ -166,7 +167,7 @@
     });
     list.scrollTop = top;
 
-    // 下: 時系列の枠。幅は時間の上限ぶん。列が 120 を超えないように刻みを決める。
+    // Bottom: the timeline frame. Its width is the time limit. The scale is chosen so there are at most 120 columns.
     var budgetMin = Math.max(1, Math.ceil((run ? run.budgetMs : 3600000) / 60000));
     var unit = Math.max(1, Math.ceil(budgetMin / 120));
     var n = Math.ceil(budgetMin / unit);
@@ -191,29 +192,29 @@
       }
     }
     Array.prototype.forEach.call($('segs').children, function (btn) {
-      btn.setAttribute('aria-label', clockAt(Number(btn.dataset.a)) + ' から ' + (Number(btn.dataset.b) - Number(btn.dataset.a) + 1) + ' 分');
+      btn.setAttribute('aria-label', clockAt(Number(btn.dataset.a)) + ', ' + (Number(btn.dataset.b) - Number(btn.dataset.a) + 1) + ' min');
     });
     $('axisStart').textContent = run ? clockAt(0) : '';
     $('axisEnd').textContent = run ? clockAt(budgetMin) : '';
 
-    // 記録から消えたものを指していたら、絞り込みを外す。
+    // Drop the filter when it points at something no longer in the records.
     if (state.finding && !findingById(state.finding)) state.finding = null;
     if (state.focus && !NAMES[state.focus] && focusName(state.focus) === state.focus) state.focus = null;
   }
 
-  // 舞台の中での位置。舞台は transform で縮むので、offset をたどって求める。
+  // Position inside the stage. The stage is scaled with a transform, so walk the offsets.
   function place(node) {
     var x = 0, y = 0, n = node;
     while (n && n.id !== 'stage') { x += n.offsetLeft; y += n.offsetTop; n = n.offsetParent; }
     return { x: x, y: y, w: node.offsetWidth, h: node.offsetHeight };
   }
 
-  // 検査対象から口へ向かう線。対象へ入力した口だけ、対象側にも矢じりを付ける。
+  // Wires from targets to interfaces. Only interfaces that sent input to a target get an arrowhead on the target side too.
   function drawWires(c, has) {
     var svg = $('wires'), ports = $('ports');
     svg.textContent = ''; ports.textContent = '';
     if (!V) return;
-    var o = { x: 280, y: 136 };   // style.css の #wires の位置
+    var o = { x: 280, y: 136 };   // position of #wires in style.css
     var perDev = {}, perAsset = {};
     V.links.forEach(function (l) { perDev[l.dev] = (perDev[l.dev] || 0) + 1; perAsset[l.asset] = (perAsset[l.asset] || 0) + 1; });
     var seenDev = {}, seenAsset = {};
@@ -247,17 +248,55 @@
       var port = el('div', 'port dim' + (has && !n ? ' off' : '') + (!has && !n ? ' idle' : ''), l.tag + (l.both ? ' ⇄' : ''));
       port.style.left = (pb.x - 32) + 'px';
       port.style.top = (y2 + o.y - 16) + 'px';
-      if (l.both) port.title = '対象への入力あり';
+      if (l.both) port.title = 'Input sent to the target';
       ports.appendChild(port);
     });
   }
 
-  // ---- 状態か記録が変わるたびに描き直すもの ----
+  // Bottom right: running jobs (recent jobs when nothing is running).
+  var KIND = { explore: 'Explore', verify: 'Verify', plan: 'Plan' };
+  function nowPanel() {
+    var jobs = V.jobs || [];
+    var live = jobs.filter(function (j) { return j.status === 'running'; });
+    var show = live.length ? live : jobs.slice(-4).reverse();
+    $('nowTitle').textContent = live.length ? 'Running jobs ' + live.length : 'Recent jobs';
+    var box = $('nowList');
+    box.textContent = '';
+    if (!show.length) { box.appendChild(el('div', 'none', V.run ? 'No jobs yet' : 'No run')); return; }
+    show.slice(0, 4).forEach(function (j) {
+      var row = el('div', 'job' + (j.status === 'running' ? ' live' : ''));
+      row.appendChild(el('span', 'k', KIND[j.kind] || j.kind || 'Job'));
+      row.appendChild(el('span', 'o', j.objective || j.id));
+      row.appendChild(el('span', 'a', NAMES['asset:' + j.asset] || ''));
+      row.title = (j.objective || '') + (j.status ? '(' + j.status + ')' : '');
+      box.appendChild(row);
+    });
+  }
+
+  // Bottom right: what this run has used so far (model tokens by role, device time). No budgets shown.
+  function k(n) { return n >= 10000 ? Math.round(n / 1000) + 'k' : n >= 1000 ? (n / 1000).toFixed(1) + 'k' : String(n || 0); }
+  function quotaPanel() {
+    var box = $('quota');
+    box.textContent = '';
+    var u = V && V.usage;
+    if (!u) { box.appendChild(el('div', 'none', 'No run')); return; }
+    var big = el('div', 'big'); big.appendChild(el('b', null, k(u.tokens))); big.appendChild(el('span', null, ' tokens'));
+    box.appendChild(big);
+    [['Planner', u.planner], ['Worker', u.worker], ['Verifier', u.verifier], ['Assistant', u.assistant]].forEach(function (r) {
+      if (!r[1]) return;
+      var row = el('div', 'urow'); row.appendChild(el('span', null, r[0])); row.appendChild(el('b', null, k(r[1])));
+      box.appendChild(row);
+    });
+    var dev = el('div', 'urow'); dev.appendChild(el('span', null, 'Device time')); dev.appendChild(el('b', null, span(u.deviceMs || 0)));
+    box.appendChild(dev);
+  }
+
+  // Redrawn whenever the state or the records change.
   function render() {
     if (!V) return;
     var c = tally(state.focus, state.win);
     var has = !!(state.focus || state.win);
-    // この機械の口から出ていった依頼の数(手作業を含む)。
+    // Requests that left through this machine's interfaces (manual ones included).
     var out = 0;
     Object.keys(c.dev).forEach(function (k) { out += c.dev[k]; });
     $('nPass').textContent = out;
@@ -274,7 +313,7 @@
     });
     drawWires(c, has);
 
-    // 時系列。1 列が T.unit 分。多い列があるときは、四角 1 つが複数件を表す。
+    // Timeline. One column is T.unit minutes. When a column is busy, one square stands for several calls.
     var buckets = [], max = 0, i;
     for (i = 0; i < T.cols; i += 1) buckets.push({});
     events().forEach(function (e) {
@@ -302,7 +341,7 @@
       col.style.background = parts.length ? 'linear-gradient(to top, ' + parts.join(', ') + ', transparent ' + y + 'px)' : 'transparent';
       col.className = k <= elapsedCol ? 'elapsed' : '';
     });
-    $('axisScale').textContent = per > 1 || T.unit > 1 ? '■ ' + per + ' 件　1 列 ' + T.unit + ' 分' : '';
+    $('axisScale').textContent = per > 1 || T.unit > 1 ? '■ ' + per + ' calls · 1 col = ' + T.unit + ' min' : '';
     Array.prototype.forEach.call($('segs').children, function (b) {
       var on = !!state.win && state.win.a === Number(b.dataset.a) && state.win.b === Number(b.dataset.b);
       b.setAttribute('aria-pressed', on ? 'true' : 'false');
@@ -317,12 +356,12 @@
 
     var labels = [];
     var f = state.finding && findingById(state.finding);
-    if (f) labels.push(f.badge + '　' + focusName(state.focus));
+    if (f) labels.push(f.badge + ' · ' + focusName(state.focus));
     else if (state.focus) labels.push(focusName(state.focus));
     if (state.win) labels.push(winLabel(state.win));
     $('filter').className = 'abs' + (has ? ' on' : '');
-    $('filterLabel').textContent = labels.join('　');
-    $('filterCounts').textContent = '実行 ' + c.pass + '　止めた ' + c.stop + '　失敗 ' + c.fail + '　手作業 ' + c.manual;
+    $('filterLabel').textContent = labels.join(' · ');
+    $('filterCounts').textContent = 'Passed ' + c.pass + ' · Blocked ' + c.stop + ' · Failed ' + c.fail + ' · Manual ' + c.manual;
 
     var box = $('msgs');
     box.textContent = '';
@@ -331,23 +370,18 @@
       if (m.who === 'me') { node.textContent = m.text; }
       else {
         node.appendChild(el('div', null, m.text));
-        if (m.act) node.appendChild(el('div', 'act', '画面: ' + m.act));
+        if (m.act) node.appendChild(el('div', 'act', 'View: ' + m.act));
       }
       box.appendChild(node);
     });
     head();
   }
 
-  // 上の帯。時計は 1 秒ごとに進める。
+  // Top band. The clock advances every second.
   function head() {
     var run = V && V.run;
     var live = !!(run && run.running) && !down;
-    var st = $('runStatus');
-    st.textContent = down ? '核に届かない' : run ? (run.stopReason === 'goal_reached' ? '目標達成' : STATUS[run.status] || run.status) : '';
-    st.className = 'tag' + (live ? ' live' : '');
-    st.title = run && run.stopReason ? String(run.stopReason) : '';
-    // まだ実行がないか、核に届かないときは、はじめの設定への入口を出す。
-    $('setupLink').hidden = DEMO || (!!run && !down);
+    $('setupLink').hidden = DEMO;
     $('projTag').textContent = PROJECT;
     $('projTag').hidden = !PROJECT;
     if (run) {
@@ -357,7 +391,7 @@
     var btn = $('stopAll');
     if (!btn.dataset.busy) {
       btn.disabled = !live;
-      btn.textContent = run && !run.running ? '停止済み' : 'すべて停止';
+      btn.textContent = run && !run.running ? 'Stopped' : 'Stop all';
     }
   }
 
@@ -369,7 +403,6 @@
     $('stage').style.transform = 'translate(' + Math.max(0, (window.innerWidth - w * k) / 2) + 'px, 0) scale(' + k + ')';
   }
 
-  // ---- 記録の取り込み ----
   var loading = false, again = false;
   function load() {
     if (loading) { again = true; return; }
@@ -407,71 +440,25 @@
       .then(function (r) { return r.json().then(function (j) { if (!r.ok) throw new Error(j.error || 'error'); return j; }); });
   }
 
-  // すべて停止。CLI の `run stop` と同じ経路を呼ぶ。確認は挟まない。
+  // Stop all: the same path as the CLI's `run stop`. No confirmation step.
   function stopAll() {
     var btn = $('stopAll');
     btn.dataset.busy = '1';
     btn.disabled = true;
-    btn.textContent = '停止中';
-    post('api/stop').then(function () { $('notice').textContent = '停止を依頼しました。'; }, function (e) { $('notice').textContent = '停止できませんでした: ' + e.message; })
+    btn.textContent = 'Stopping';
+    post('api/stop').then(function () { $('notice').textContent = 'Stop requested.'; }, function (e) { $('notice').textContent = 'Could not stop: ' + e.message; })
       .then(function () { delete btn.dataset.busy; load(); });
   }
 
-  // ---- アシスタント ----
-  // モデルが使えるときは /api/ask が答える。モデルに渡る道具は「記録を読む」「画面の状態を書き換える」の 2 種類だけ。
-  // 使えないとき(割り当てなし、利用枠切れ、拒否)は、下の決まった応答で答える。
-  function countFindings(asset) { return V.findings.filter(function (f) { return f.asset === asset; }).length; }
-  function answer(q) {
-    if (!V) return { keep: true, text: 'まだ記録を読めていません。' };
-    var tm = q.match(/(\d{1,2})[::](\d{2})/);
-    if (/戻|リセット|全体|解除/.test(q)) return { focus: null, win: null, text: '全体に戻しました。', act: '全体' };
-    if (tm && V.run) {
-      var d = new Date(V.run.startedMs);
-      d.setHours(parseInt(tm[1], 10), parseInt(tm[2], 10), 0, 0);
-      var idx = Math.round((d.getTime() - V.run.startedMs) / 60000);
-      var last = T.cols * T.unit - 1;
-      idx = Math.max(2, Math.min(last - 2, idx));
-      var w = { a: idx - 2, b: idx + 2 };
-      var t = tally(null, w);
-      return { focus: null, win: w, text: '実行 ' + t.pass + '、止めた ' + t.stop + '、失敗 ' + t.fail + '、手作業 ' + t.manual + '。', act: winLabel(w) };
-    }
-    if (/確定|重|深刻|危/.test(q)) {
-      var top = V.findings.filter(function (f) { return f.state === 'verified'; })[0];
-      if (!top) return { keep: true, text: '確定した発見はまだありません。' };
-      return { finding: top.id, focus: 'asset:' + top.asset, win: null, text: top.title + '。' + (top.evidence[0] || ''), act: top.badge + '　' + focusName('asset:' + top.asset) };
-    }
-    if (/発見|見つ|候補/.test(q)) {
-      var n = {}, parts = [];
-      V.findings.forEach(function (f) { n[f.badge] = (n[f.badge] || 0) + 1; });
-      Object.keys(n).forEach(function (k) { parts.push(k + ' ' + n[k]); });
-      return { keep: true, text: '発見 ' + V.findings.length + (parts.length ? '。' + parts.join('、') : '') + '。' };
-    }
-    if (/止/.test(q)) {
-      var why = {}, best = '';
-      events().forEach(function (e) { if (e.r === 'stop') { why[e.w] = (why[e.w] || 0) + 1; if (!best || why[e.w] > why[best]) best = e.w; } });
-      var ns = tally('stop', null).stop;
-      return { focus: 'stop', win: null, text: '止めた ' + ns + '。' + (ns ? '核が実行前に断ったもので、機器には届いていません。' + (best ? '最多の理由は ' + best + '。' : '') : ''), act: NAMES.stop };
-    }
-    if (/失敗/.test(q)) return { focus: 'fail', win: null, text: '失敗 ' + tally('fail', null).fail + '。', act: NAMES.fail };
-    if (/手作業|人/.test(q)) return { focus: 'manual', win: null, text: '手作業 ' + tally('manual', null).manual + '。', act: NAMES.manual };
-    var low = q.toLowerCase(), hit = null;
-    V.host.interfaces.forEach(function (it) {
-      var link = V.links.filter(function (l) { return l.dev === it.id; })[0];
-      var keys = [it.name, it.id, it.kind, link ? link.tag : ''].concat(it.kind === 'wifi_monitor' ? ['無線', '電波', 'wifi'] : it.kind === 'hackrf' ? ['sdr', 'hackrf', '周波数'] : it.kind === 'lab_mock' ? ['実験室', '模擬', 'mock'] : []);
-      if (!hit && keys.some(function (k) { return k && low.indexOf(k.toLowerCase()) >= 0; })) hit = it;
-    });
-    if (hit) return { focus: 'dev:' + hit.id, win: null, text: hit.name + ' で実行 ' + (tally('dev:' + hit.id, null).dev[hit.id] || 0) + ' 回。', act: hit.name };
-    var tg = V.targets.filter(function (t) { return low.indexOf(t.name.toLowerCase()) >= 0 || low.indexOf(t.id.toLowerCase()) >= 0; })[0];
-    if (tg) return { focus: 'asset:' + tg.id, win: null, text: tg.name + ' へ実行 ' + (tally('asset:' + tg.id, null).asset[tg.id] || 0) + ' 回。発見 ' + countFindings(tg.id) + '。', act: tg.name };
-    return { keep: true, text: '発見、止めた、口の名前、時刻で聞けます。' };
-  }
+  // Assistant: /api/ask answers when a model can be used. The model gets two tools only: read the records, switch the view.
+  // When it cannot (no model assigned, quota exhausted, refusal), the panel says the assistant is unavailable.
   function actLabel(a) {
     var parts = [];
     var f = a.finding && findingById(a.finding);
     if (f) parts.push(f.badge);
     if (a.focus) parts.push(focusName(a.focus));
     if (a.win) parts.push(winLabel(a.win));
-    return parts.length ? parts.join('　') : '全体';
+    return parts.length ? parts.join(' · ') : 'All';
   }
   function ask(q) {
     q = String(q || '').trim();
@@ -482,9 +469,7 @@
     post('api/ask', { q: q, screen: screen, run: V && V.run ? V.run.id : null }).catch(function () { return { fallback: true }; }).then(function (r) {
       var patch = {}, reply;
       if (r.fallback || !r.text) {
-        var a = answer(q);
-        reply = { who: 'ai', text: a.text, act: a.act || '' };
-        if (!a.keep) { patch.focus = a.focus; patch.win = a.win; patch.finding = a.finding || null; }
+        reply = { who: 'ai', text: 'The assistant is unavailable right now.', act: '' };
       } else {
         reply = { who: 'ai', text: r.text, act: '' };
         if (r.act) {
@@ -497,7 +482,6 @@
     });
   }
 
-  // ---- 最初に 1 回だけ ----
   $('clear').addEventListener('click', function () { set({ focus: null, win: null, finding: null }); });
   $('ask').addEventListener('submit', function (ev) {
     ev.preventDefault();
@@ -519,4 +503,5 @@
   load();
   listen();
   setInterval(head, 1000);
+
 })();

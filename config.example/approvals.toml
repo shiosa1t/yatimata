@@ -1,3 +1,3 @@
-# 人間による事前承認。オペレーターが書く。モデルには書けない。
-# 承認は、具体的な操作・対象・引数・期限に束縛される。別の操作や対象には転用できない。
-# 受信だけなら承認は要らないので、最初は空でよい。
+# Approvals given by a human in advance. Written by the operator; models cannot write them.
+# An approval is bound to a specific operation, target, arguments and expiry. It cannot be reused for anything else.
+# Receiving needs no approval, so this file can start empty.

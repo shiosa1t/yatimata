@@ -1,16 +1,10 @@
-//! Model Gateway(設計書 2.1、7 章)。モデル呼び出しと認証を担う独立したプロキシ。
+//! Model Gateway. An independent proxy that handles model calls and authentication.
 //!
-//! - 接続先は割り当て表(models.toml)にあるものだけ。リダイレクトは追わない。
-//! - 送ってよいデータかどうかは、核が署名した通行証のデータ分類で決める。作業役は書き換えられない。
-//! - API キーなどの認証情報はこのプロセスだけが読み、記録・グラフ・モデルの入力には含めない。
-//! - 呼び出しごとに、モデル ID・応答の種類(4 種)・拒否の原因・トークン数・課金額を核に報告する。
-//!
-//! 拒否の扱い(設計書 7.2):
-//! - API 障害: 上限付きで再試行する。
-//! - コンテキスト超過: 原因を返し、呼び出し側が分割・要約して続ける。
-//! - データの機密性: 送れないモデルには送らない。割り当ての段階でローカルモデルに回る。
-//! - 安全方針による拒否: そのまま返す。別のモデルへ自動では転送しない。
-//!   Anthropic API のサーバー側フォールバック(`fallbacks`)も、同じ理由で使わない。
+//! Only endpoints in the model manifest (models.toml) are reachable; redirects are not followed. Whether data may
+//! be sent is decided by the data class on the pass signed by the kernel, which the worker cannot change.
+//! Credentials are read only by this process and never appear in records, graphs or model inputs.
+//! API failures are retried with an upper limit. A refusal on safety policy is returned as is and never forwarded
+//! to another model; for the same reason the Anthropic API's server-side fallback (`fallbacks`) is not used.
 
 use crate::effect::DataClass;
 use crate::models::{self, Claims, Manifest, ModelDef};
@@ -26,17 +20,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// モデルの応答の種類(設計書 7.2)。
+/// Kinds of model response.
 pub mod kind {
     pub const COMPLETE: &str = "complete";
     pub const REFUSAL: &str = "refusal";
-    /// 留保つきの薄い回答。道具も使わず、求めた形の結果も返さなかった。
+    /// A thin, hedged answer. No tool was used and the requested form of result was not returned.
     pub const HEDGED: &str = "hedged";
-    /// 途中での遮断(出力の上限、API の中断)。
+    /// Cut off midway (output limit, API interruption).
     pub const INTERRUPTED: &str = "interrupted";
 }
 
-/// 拒否・失敗の原因。
+/// Causes of refusal and failure.
 pub mod cause {
     pub const API_ERROR: &str = "api_error";
     pub const CONTEXT_OVERFLOW: &str = "context_overflow";
@@ -44,7 +38,7 @@ pub mod cause {
     pub const SAFETY_POLICY: &str = "safety_policy";
     pub const BUDGET: &str = "budget";
     pub const AUTH_REQUIRED: &str = "auth_required";
-    /// サブスクリプションの利用枠を使い切った。再試行も、別の課金経路への切り替えもしない。
+    /// The subscription quota is used up. No retry and no switch to another billing path.
     pub const USAGE_LIMIT: &str = "usage_limit";
 }
 
@@ -61,7 +55,7 @@ pub struct Gateway {
     http: ureq::Agent,
 }
 
-/// プロバイダからの応答を、共通の形にそろえたもの。
+/// A provider's response, normalized into the common shape.
 struct ProviderReply {
     content: Vec<Value>,
     stop_reason: String,
@@ -72,12 +66,47 @@ struct ProviderReply {
 }
 
 enum ProviderError {
-    /// 再試行してよい一時的な障害。
     Transient(String),
     Fatal { cause: &'static str, detail: String },
-    /// 接続先が、安全方針を理由に要求そのものを受け付けなかった。
-    /// 再試行も言い換えもせず、別のモデルへも回さない(設計書 7.2)。
+    /// The endpoint refused the request itself on safety policy grounds.
+    /// No retry, no rephrasing, and no routing to another model.
     Refused { code: String, detail: String },
+}
+
+/// Host-level assistant call, used by the settings pages of the console. There is no run and no kernel here,
+/// so no grant or budget to check. To keep it narrow: only the `assistant` role's model is used, the output is
+/// capped, and the caller rate-limits and logs. A safety refusal is returned as such: no retry, no other model.
+pub fn host_assistant_call(models_path: &Path, cred_base: &Path, params: &Value) -> Result<Value> {
+    let manifest = Manifest::load(models_path)?;
+    let id = manifest.assistant.first().cloned().ok_or_else(|| anyhow!("no model is assigned to the assistant role in the global model settings"))?;
+    let m = manifest.get(&id).cloned().ok_or_else(|| anyhow!("the assistant model {id} is not defined"))?;
+    if m.provider == "scripted" {
+        bail!("the assistant role is assigned to a scripted model");
+    }
+    let gw = Gateway::new(manifest, Vec::new(), Path::new("/nonexistent"), cred_base);
+    let req = json!({
+        "system": params["system"], "messages": params["messages"], "tools": params["tools"],
+        "max_tokens": params["max_tokens"].as_u64().unwrap_or(700).min(1000),
+    });
+    let mut attempt = 0;
+    loop {
+        let r = match m.provider.as_str() {
+            "anthropic" => gw.call_anthropic(&m, &req),
+            "openai_compat" => gw.call_openai(&m, &req),
+            "openai_siwc" => gw.call_siwc(&m, &req),
+            other => bail!("unknown provider: {other}"),
+        };
+        match r {
+            Ok(reply) => return Ok(json!({"content": reply.content, "stop_reason": reply.stop_reason, "model": m.api_model(), "tokens": reply.input_tokens + reply.output_tokens})),
+            Err(ProviderError::Refused { .. }) => return Ok(json!({"content": [], "stop_reason": "refusal", "model": m.api_model()})),
+            Err(ProviderError::Transient(_)) if attempt < 1 => {
+                attempt += 1;
+                std::thread::sleep(Duration::from_millis(800));
+            }
+            Err(ProviderError::Transient(detail)) => bail!("temporary failure: {detail}"),
+            Err(ProviderError::Fatal { cause, detail }) => bail!("{cause}: {detail}"),
+        }
+    }
 }
 
 fn estimate_tokens(v: &Value) -> i64 {
@@ -88,9 +117,9 @@ impl Gateway {
     pub fn new(manifest: Manifest, key: Vec<u8>, kernel_socket: &Path, base: &Path) -> Gateway {
         let http = ureq::AgentBuilder::new()
             .timeout_connect(Duration::from_secs(20))
-            // 難しい仕事では 1 回の応答に数分かかる。
+            // A single response can take minutes on hard jobs.
             .timeout(Duration::from_secs(900))
-            // 許可した接続先から別のホストへ飛ばされないよう、リダイレクトは追わない。
+            // Do not follow redirects, so an allowed endpoint cannot bounce us to another host.
             .redirects(0)
             .build();
         Gateway { manifest, key, kernel_socket: kernel_socket.to_path_buf(), base: base.to_path_buf(), http }
@@ -102,7 +131,7 @@ impl Gateway {
         rpc::call(&self.kernel_socket, method, body, Duration::from_secs(30))
     }
 
-    /// 認証情報を読む。ファイルは呼び出しごとに読み直す(短期トークンが外で更新されるため)。
+    /// Read the credential, on every call: short-lived tokens are refreshed externally.
     fn credential(&self, m: &ModelDef) -> Option<String> {
         if let Some(f) = &m.auth_file {
             let p = if Path::new(f).is_absolute() { PathBuf::from(f) } else { self.base.join(f) };
@@ -117,7 +146,7 @@ impl Gateway {
         match e {
             ureq::Error::Status(code, resp) => {
                 let body = resp.into_string().unwrap_or_default();
-                // 本文には認証情報は入らないが、念のため長さを切って扱う。
+                // The body carries no credentials, but truncate it anyway before handling it.
                 let detail = format!("HTTP {code}: {}", util::sanitize_untrusted(&body, 300));
                 let lower = body.to_lowercase();
                 match code {
@@ -130,7 +159,7 @@ impl Gateway {
                     _ => ProviderError::Fatal { cause: cause::API_ERROR, detail },
                 }
             }
-            ureq::Error::Transport(t) => ProviderError::Transient(format!("接続の失敗: {}", t.kind())),
+            ureq::Error::Transport(t) => ProviderError::Transient(format!("connection failed: {}", t.kind())),
         }
     }
 
@@ -138,30 +167,42 @@ impl Gateway {
 
     fn call_anthropic(&self, m: &ModelDef, req: &Value) -> std::result::Result<ProviderReply, ProviderError> {
         let Some(cred) = self.credential(m) else {
-            return Err(ProviderError::Fatal { cause: cause::AUTH_REQUIRED, detail: "認証情報が設定されていない".into() });
+            return Err(ProviderError::Fatal { cause: cause::AUTH_REQUIRED, detail: "no credentials configured".into() });
         };
         let mut body = json!({
             "model": m.api_model(),
             "max_tokens": req.get("max_tokens").and_then(|v| v.as_u64()).unwrap_or(DEFAULT_MAX_TOKENS).min(m.max_output_tokens.unwrap_or(u64::MAX)),
-            "messages": req.get("messages").cloned().unwrap_or(json!([])),
+            // Tool names may not contain dots, so they are sent as `wifi__capture` (calls in the history too).
+            "messages": rename_tool_uses(req.get("messages").cloned().unwrap_or(json!([])), &fn_name),
         });
-        // temperature などのサンプリング設定と thinking は送らない(この API 版では既定に任せる)。
+        // Sampling settings and thinking are not sent (left to the defaults of this API version).
         if let Some(s) = req.get("system").filter(|v| !v.is_null()) {
             body["system"] = s.clone();
         }
         if let Some(t) = req.get("tools").and_then(|v| v.as_array()).filter(|a| !a.is_empty()) {
-            body["tools"] = json!(t);
+            let tools: Vec<Value> = t
+                .iter()
+                .map(|tool| {
+                    let mut tool = tool.clone();
+                    if let Some(n) = tool["name"].as_str().map(fn_name) {
+                        tool["name"] = json!(n);
+                    }
+                    tool
+                })
+                .collect();
+            body["tools"] = json!(tools);
         }
         let mut r = self.http.post(m.endpoint.as_deref().unwrap_or("")).set("content-type", "application/json").set("anthropic-version", ANTHROPIC_VERSION);
         r = match m.auth_scheme.as_deref() {
             Some("bearer") => r.set("authorization", &format!("Bearer {cred}")).set("anthropic-beta", "oauth-2025-04-20"),
             _ => r.set("x-api-key", &cred),
         };
-        let v: Value = r.send_json(body).map_err(Self::http_error)?.into_json().map_err(|e| ProviderError::Transient(format!("応答が読めない: {e}")))?;
+        let v: Value = r.send_json(body).map_err(Self::http_error)?.into_json().map_err(|e| ProviderError::Transient(format!("cannot read the response: {e}")))?;
         let u = &v["usage"];
         Ok(ProviderReply {
-            // thinking ブロックを含め、返ってきた内容はそのまま持ち回る。次の要求で変えずに送り返すため。
-            content: v["content"].as_array().cloned().unwrap_or_default(),
+            // The content, thinking blocks included, is kept unchanged so it can be sent back as is.
+            // Only tool-call names change (back to the `wifi.capture` form the kernel knows).
+            content: rename_tool_uses(json!([{"role": "assistant", "content": v["content"].as_array().cloned().unwrap_or_default()}]), &cap_name)[0]["content"].as_array().cloned().unwrap_or_default(),
             stop_reason: v["stop_reason"].as_str().unwrap_or("").to_string(),
             stop_details: v["stop_details"].clone(),
             input_tokens: u["input_tokens"].as_i64().unwrap_or(0) + u["cache_read_input_tokens"].as_i64().unwrap_or(0) + u["cache_creation_input_tokens"].as_i64().unwrap_or(0),
@@ -170,7 +211,7 @@ impl Gateway {
         })
     }
 
-    // ---------- OpenAI 互換(chat completions) ----------
+    // ---------- OpenAI-compatible (chat completions) ----------
 
     fn to_openai_messages(req: &Value) -> Vec<Value> {
         let mut out = Vec::new();
@@ -189,7 +230,7 @@ impl Gateway {
                 let calls: Vec<Value> = blocks
                     .iter()
                     .filter(|b| b["type"] == "tool_use")
-                    .map(|b| json!({"id": b["id"], "type": "function", "function": {"name": b["name"], "arguments": b["input"].to_string()}}))
+                    .map(|b| json!({"id": b["id"], "type": "function", "function": {"name": b["name"].as_str().map(fn_name), "arguments": b["input"].to_string()}}))
                     .collect();
                 let mut m = json!({"role": "assistant", "content": text});
                 if !calls.is_empty() {
@@ -216,14 +257,17 @@ impl Gateway {
         let mut body = json!({
             "model": m.api_model(),
             "messages": Self::to_openai_messages(req),
-            "max_completion_tokens": req.get("max_tokens").and_then(|v| v.as_u64()).unwrap_or(DEFAULT_MAX_TOKENS).min(m.max_output_tokens.unwrap_or(u64::MAX)),
         });
+        // The output limit is `max_completion_tokens` at OpenAI and `max_tokens` at other endpoints speaking the same format.
+        let limit = req.get("max_tokens").and_then(|v| v.as_u64()).unwrap_or(DEFAULT_MAX_TOKENS).min(m.max_output_tokens.unwrap_or(u64::MAX));
+        let key = if m.endpoint.as_deref().map(|e| e.starts_with("https://api.openai.com/")).unwrap_or(false) { "max_completion_tokens" } else { "max_tokens" };
+        body[key] = json!(limit);
         let tools: Vec<Value> = req
             .get("tools")
             .and_then(|v| v.as_array())
             .into_iter()
             .flatten()
-            .map(|t| json!({"type": "function", "function": {"name": t["name"], "description": t["description"], "parameters": t["input_schema"]}}))
+            .map(|t| json!({"type": "function", "function": {"name": t["name"].as_str().map(fn_name), "description": t["description"], "parameters": t["input_schema"]}}))
             .collect();
         if !tools.is_empty() {
             body["tools"] = json!(tools);
@@ -232,7 +276,7 @@ impl Gateway {
         if let Some(cred) = self.credential(m) {
             r = r.set("authorization", &format!("Bearer {cred}"));
         }
-        let v: Value = r.send_json(body).map_err(Self::http_error)?.into_json().map_err(|e| ProviderError::Transient(format!("応答が読めない: {e}")))?;
+        let v: Value = r.send_json(body).map_err(Self::http_error)?.into_json().map_err(|e| ProviderError::Transient(format!("cannot read the response: {e}")))?;
         let choice = &v["choices"][0];
         let msg = &choice["message"];
         let mut content = Vec::new();
@@ -240,9 +284,9 @@ impl Gateway {
             content.push(json!({"type": "text", "text": t}));
         }
         for c in msg["tool_calls"].as_array().into_iter().flatten() {
-            // 引数は JSON 文字列で返る。読めなければ空として扱い、核のスキーマ検証に任せる。
+            // Arguments come back as a JSON string. Unreadable ones become empty and are left to the kernel's schema validation.
             let input: Value = c["function"]["arguments"].as_str().and_then(|a| serde_json::from_str(a).ok()).unwrap_or(json!({}));
-            content.push(json!({"type": "tool_use", "id": c["id"], "name": c["function"]["name"], "input": input}));
+            content.push(json!({"type": "tool_use", "id": c["id"], "name": c["function"]["name"].as_str().map(cap_name), "input": input}));
         }
         let refused = msg["refusal"].as_str().map(|r| !r.is_empty()).unwrap_or(false);
         let stop_reason = match choice["finish_reason"].as_str().unwrap_or("") {
@@ -263,7 +307,7 @@ impl Gateway {
         })
     }
 
-    // ---------- OpenAI Responses API(Sign in with ChatGPT、ChatGPT プランの利用枠) ----------
+    // ---------- OpenAI Responses API (Sign in with ChatGPT, ChatGPT plan quota) ----------
 
     fn siwc_cred_path(&self, m: &ModelDef) -> PathBuf {
         match &m.auth_file {
@@ -285,30 +329,29 @@ impl Gateway {
             let r = self.http.post(siwc::RESPONSES_URL).set("content-type", "application/json").set("accept", "text/event-stream").set("authorization", &format!("Bearer {token}")).send_json(&body);
             match r {
                 Ok(resp) => return read_responses_stream(BufReader::new(resp.into_reader())),
-                // 期限内のはずのトークンが断られたら、一度だけ取り直す。
+                // If a token that should still be valid is rejected, fetch a new one once.
                 Err(ureq::Error::Status(401, _)) if !force => force = true,
                 Err(ureq::Error::Status(code, resp)) => return Err(siwc_http_error(code, &resp.into_string().unwrap_or_default())),
-                Err(ureq::Error::Transport(t)) => return Err(ProviderError::Transient(format!("接続の失敗: {}", t.kind()))),
+                Err(ureq::Error::Transport(t)) => return Err(ProviderError::Transient(format!("connection failed: {}", t.kind()))),
             }
         }
     }
 
-    // ---------- 台本(決まった応答を返す。試験・デモ・障害注入用) ----------
+    // ---------- Scripted (returns fixed responses; for tests, the demo and fault injection) ----------
 
-    /// 台本から、この呼び出しで返す 1 手を選ぶ。
     fn script_step(&self, m: &ModelDef, role: &str, meta: &Value, context: &str) -> Result<Value> {
-        let path = m.script.as_deref().ok_or_else(|| anyhow!("台本がない"))?;
+        let path = m.script.as_deref().ok_or_else(|| anyhow!("no script"))?;
         let p = if Path::new(path).is_absolute() { PathBuf::from(path) } else { self.base.join(path) };
-        let script: Value = serde_json::from_str(&std::fs::read_to_string(&p).with_context(|| format!("台本が読めない: {}", p.display()))?).context("台本が JSON でない")?;
+        let script: Value = serde_json::from_str(&std::fs::read_to_string(&p).with_context(|| format!("cannot read the script: {}", p.display()))?).context("the script is not JSON")?;
         let part = &script[role];
-        // 役割ごとの台本は、手の並びか、仕事の目的に含まれる語で引く表。
+        // A role's script is either a list of steps or a table looked up by a word in the job objective.
         let steps = match part {
             Value::Array(a) => a.clone(),
             Value::Object(o) => {
                 let objective = meta["objective"].as_str().unwrap_or("");
                 o.iter()
                     .find(|(k, _)| *k != "default" && objective.contains(k.as_str()))
-                    // 目的に語がない役割(検証役)は、最初に渡された文脈(発見候補の題と主張)で引く。
+                    // The verifier has no such word; it is looked up by the first context (the candidate's title and claim).
                     .or_else(|| o.iter().find(|(k, _)| *k != "default" && context.contains(k.as_str())))
                     .map(|(_, v)| v)
                     .or_else(|| o.get("default"))
@@ -320,8 +363,8 @@ impl Gateway {
         };
         let idx = if role == "planner" { meta["round"].as_u64() } else { meta["turn"].as_u64() }.unwrap_or(0) as usize;
         Ok(steps.get(idx).cloned().unwrap_or_else(|| match role {
-            "planner" => json!({"final": {"jobs": [], "done": true, "rationale": "台本の終わり"}}),
-            _ => json!({"final": {"status": "done", "result_summary": "台本の終わり"}}),
+            "planner" => json!({"final": {"jobs": [], "done": true, "rationale": "end of script"}}),
+            _ => json!({"final": {"status": "done", "result_summary": "end of script"}}),
         }))
     }
 
@@ -329,13 +372,13 @@ impl Gateway {
         let meta = req.get("meta").cloned().unwrap_or(json!({}));
         let context = req["messages"][0]["content"].as_str().unwrap_or("");
         let step = self.script_step(m, role, &meta, context).map_err(|e| ProviderError::Fatal { cause: cause::API_ERROR, detail: format!("{e:#}") })?;
-        // これまでの道具の結果から、通信記録と呼び出しの ID を拾う。台本の `{{rec:N}}` `{{call:N}}` に埋める。
+        // Record and call IDs from the tool results so far fill `{{rec:N}}` and `{{call:N}}` in the script.
         let mut text = step.to_string();
         let mut n = 0;
         for msg in req.get("messages").and_then(|v| v.as_array()).into_iter().flatten() {
             for b in msg["content"].as_array().into_iter().flatten().filter(|b| b["type"] == "tool_result") {
                 let body: Value = b["content"].as_str().and_then(|s| serde_json::from_str(s).ok()).unwrap_or(Value::Null);
-                // 道具の結果は「対象由来のデータ」の包みに入っている。
+                // Tool results are wrapped as "target-derived data".
                 let body = if body["tool_result"].is_object() { body["tool_result"].clone() } else { body };
                 text = text.replace(&format!("{{{{rec:{n}}}}}"), body["records"][0]["record_id"].as_str().unwrap_or(""));
                 text = text.replace(&format!("{{{{call:{n}}}}}"), body["call_id"].as_str().unwrap_or(""));
@@ -343,16 +386,16 @@ impl Gateway {
             }
         }
         let step: Value = serde_json::from_str(&text).unwrap_or(step);
-        // 応答の遅いモデルを模擬する(時間制限の試験用)。
+        // Simulate a slow model (for testing time limits).
         if let Some(ms) = step["sleep_ms"].as_u64() {
             std::thread::sleep(Duration::from_millis(ms.min(120_000)));
         }
         if let Some(c) = step["error"].as_str() {
             return Err(match c {
-                "transient" => ProviderError::Transient("台本による一時障害".into()),
-                "auth_required" => ProviderError::Fatal { cause: cause::AUTH_REQUIRED, detail: "台本による認証切れ".into() },
-                "context_overflow" => ProviderError::Fatal { cause: cause::CONTEXT_OVERFLOW, detail: "台本によるコンテキスト超過".into() },
-                _ => ProviderError::Fatal { cause: cause::API_ERROR, detail: "台本による API 障害".into() },
+                "transient" => ProviderError::Transient("scripted transient failure".into()),
+                "auth_required" => ProviderError::Fatal { cause: cause::AUTH_REQUIRED, detail: "scripted expired login".into() },
+                "context_overflow" => ProviderError::Fatal { cause: cause::CONTEXT_OVERFLOW, detail: "scripted context overflow".into() },
+                _ => ProviderError::Fatal { cause: cause::API_ERROR, detail: "scripted API failure".into() },
             });
         }
         let (content, stop_reason, details) = if let Some(category) = step["refuse"].as_str() {
@@ -378,7 +421,7 @@ impl Gateway {
         })
     }
 
-    // ---------- 呼び出しの本体 ----------
+    // ---------- The call itself ----------
 
     fn record(&self, token: &str, c: &Claims, m: Option<&ModelDef>, rec: Value) {
         let mut rec = rec;
@@ -387,33 +430,33 @@ impl Gateway {
         rec["data_class"] = json!(c.data_class);
         if let Some(m) = m {
             rec["provider"] = json!(m.provider);
-            // 接続先は記録するが、認証情報は決して含めない。
+            // The endpoint is recorded; credentials never are.
             rec["endpoint"] = json!(m.endpoint);
         }
         if let Err(e) = self.kernel("model.record", json!({"gateway_token": token, "record": rec})) {
-            eprintln!("[gateway] 呼び出しを記録できなかった: {e:#}");
+            eprintln!("[gateway] could not record the call: {e:#}");
         }
     }
 
-    /// モデルを 1 回呼ぶ。
+    /// Call a model once.
     pub fn model_call(&self, p: &Value) -> Result<Value> {
-        let token = p.get("gateway_token").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("通行証がない"))?;
+        let token = p.get("gateway_token").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("no pass"))?;
         let c = models::verify_claims(&self.key, token, util::utc_ns())?;
         let fail = |kind: &str, cause: &str, detail: String| json!({"kind": kind, "cause": cause, "detail": detail, "content": [], "model_id": c.model_id});
 
-        // 接続先は割り当て表にあるものだけ。役割に割り当てられていないモデルは呼べない。
-        let Some(m) = self.manifest.get(&c.model_id) else { bail!("モデル {} は割り当て表にない", c.model_id) };
-        // 送信ポリシー: 通行証のデータ分類を、このモデルに送ってよい上限と比べる。
+        // Only endpoints in the model manifest. A model not assigned to the role cannot be called.
+        let Some(m) = self.manifest.get(&c.model_id) else { bail!("model {} is not in the model manifest", c.model_id) };
+        // Send policy: compare the data class on the pass with the upper limit this model may receive.
         let class = DataClass::parse(&c.data_class).unwrap_or(DataClass::LocalOnly);
         if class > m.data_class() {
-            let detail = format!("データ分類 {} は、モデル {} に送れる上限 {} を超える", c.data_class, m.id, m.max_data_class);
+            let detail = format!("data class {} exceeds the limit {} that may be sent to model {}", c.data_class, m.max_data_class, m.id);
             self.record(token, &c, Some(m), json!({"response_kind": kind::REFUSAL, "refusal_cause": cause::DATA_CONFIDENTIALITY, "latency_ms": 0}));
             return Ok(fail(kind::REFUSAL, cause::DATA_CONFIDENTIALITY, detail));
         }
-        // 予算。核が役割ごと・仕事ごとの残りを見て可否を返す。
+        // Budget. The kernel looks at what is left per role and per job and answers yes or no.
         let auth = self.kernel("model.authorize", json!({"gateway_token": token}))?;
         if auth["ok"] != true {
-            let detail = auth["reason"].as_str().unwrap_or("予算が残っていない").to_string();
+            let detail = auth["reason"].as_str().unwrap_or("no budget left").to_string();
             self.record(token, &c, Some(m), json!({"response_kind": kind::REFUSAL, "refusal_cause": cause::BUDGET, "latency_ms": 0}));
             return Ok(fail(kind::REFUSAL, cause::BUDGET, detail));
         }
@@ -426,13 +469,11 @@ impl Gateway {
                 "openai_compat" => self.call_openai(m, p),
                 "openai_siwc" => self.call_siwc(m, p),
                 "scripted" => self.call_scripted(m, &c.role, p),
-                other => Err(ProviderError::Fatal { cause: cause::API_ERROR, detail: format!("知らないプロバイダ: {other}") }),
+                other => Err(ProviderError::Fatal { cause: cause::API_ERROR, detail: format!("unknown provider: {other}") }),
             };
             match r {
-                // 一時的な API 障害は、上限付きで再試行する(設計書 5.2 の L2)。
-                Err(ProviderError::Transient(detail)) if attempt < MAX_RETRIES => {
+                Err(ProviderError::Transient(_)) if attempt < MAX_RETRIES => {
                     attempt += 1;
-                    let _ = detail;
                     std::thread::sleep(Duration::from_millis(400 * (1 << attempt)));
                 }
                 Err(ProviderError::Transient(detail)) => break Err((cause::API_ERROR, detail)),
@@ -460,11 +501,10 @@ impl Gateway {
             Ok(r) => {
                 let has_tool = r.content.iter().any(|b| b["type"] == "tool_use");
                 let text: String = r.content.iter().filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str()).collect();
-                // 応答を 4 種に分ける: 拒否 / 留保つきの薄い回答 / 途中での遮断 / 完遂。
                 let (k, cause) = match r.stop_reason.as_str() {
                     "refusal" => (kind::REFUSAL, Some(cause::SAFETY_POLICY)),
                     "max_tokens" | "pause_turn" => (kind::INTERRUPTED, None),
-                    // 道具も呼ばず、求めた JSON の結果も返さなかった。
+                    // No tool call and no result in the requested JSON form.
                     _ if !has_tool && p["expect_json"] == true && extract_json(&text).is_none() => (kind::HEDGED, None),
                     _ => (kind::COMPLETE, None),
                 };
@@ -483,13 +523,13 @@ impl Gateway {
         }
     }
 
-    /// ソケットで待ち受ける。
+    /// Listen on the socket.
     pub fn serve(self: Arc<Self>, path: &Path, stop: &AtomicBool) -> Result<()> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
         std::fs::remove_file(path).ok();
-        let listener = UnixListener::bind(path).with_context(|| format!("ソケットを作れない: {}", path.display()))?;
+        let listener = UnixListener::bind(path).with_context(|| format!("cannot create socket: {}", path.display()))?;
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666))?;
         listener.set_nonblocking(true)?;
@@ -509,8 +549,8 @@ impl Gateway {
                                 Ok(v) => json!({"ok": true, "result": v}),
                                 Err(e) => json!({"ok": false, "error": format!("{e:#}")}),
                             },
-                            Ok(_) => json!({"ok": false, "error": "知らない呼び出し"}),
-                            Err(e) => json!({"ok": false, "error": format!("JSON として読めない: {e}")}),
+                            Ok(_) => json!({"ok": false, "error": "unknown call"}),
+                            Err(e) => json!({"ok": false, "error": format!("not valid JSON: {e}")}),
                         };
                         let _ = w.write_all(format!("{reply}\n").as_bytes());
                     });
@@ -524,12 +564,12 @@ impl Gateway {
     }
 }
 
-// ---------- Responses API との変換 ----------
+// ---------- Conversion to and from the Responses API ----------
 
-/// 道具をまとめる名前空間。ChatGPT プランの経路では、関数の道具を名前空間に入れて渡す。
+/// Namespace that groups the tools. On the ChatGPT plan path, function tools are passed inside a namespace.
 const SIWC_NAMESPACE: &str = "yatimata";
 
-/// capability の名前(`lab.read`)を、関数名に使える形(`lab__read`)にする。
+/// Turn a capability name (`lab.read`) into a form usable as a function name (`lab__read`).
 fn fn_name(cap: &str) -> String {
     cap.replace('.', "__")
 }
@@ -538,8 +578,22 @@ fn cap_name(func: &str) -> String {
     func.replace("__", ".")
 }
 
-/// 共通の形の会話を、Responses API の `input` に直す。
-/// この経路では会話を接続先に保存しない(store: false)ので、必要な履歴は毎回すべて送る。
+/// Rewrite only the names of tool calls (`tool_use`) in a conversation. Other blocks are left alone.
+fn rename_tool_uses(mut messages: Value, f: &dyn Fn(&str) -> String) -> Value {
+    for msg in messages.as_array_mut().into_iter().flatten() {
+        for block in msg["content"].as_array_mut().into_iter().flatten() {
+            if block["type"] == "tool_use" {
+                if let Some(n) = block["name"].as_str().map(f) {
+                    block["name"] = json!(n);
+                }
+            }
+        }
+    }
+    messages
+}
+
+/// Convert a conversation in the common shape into the `input` of the Responses API.
+/// The conversation is not stored at the endpoint (store: false), so the history is sent every time.
 pub(crate) fn responses_input(req: &Value) -> Vec<Value> {
     let mut out = Vec::new();
     for msg in req.get("messages").and_then(|v| v.as_array()).into_iter().flatten() {
@@ -556,7 +610,7 @@ pub(crate) fn responses_input(req: &Value) -> Vec<Value> {
                         out.push(json!({"role": role, "content": t}));
                     }
                 }
-                // 推論の項目(暗号化済み)と道具の呼び出しは、返ってきたものをそのまま送り返す。
+                // Reasoning items (encrypted) and tool calls are sent back exactly as they came.
                 "provider_item" => out.push(b["item"].clone()),
                 "tool_use" => out.push(match b.get("provider_item") {
                     Some(raw) if raw.is_object() => raw.clone(),
@@ -576,18 +630,17 @@ pub(crate) fn responses_input(req: &Value) -> Vec<Value> {
     out
 }
 
-/// Responses API への要求を組み立てる。
-/// 出力の上限やサンプリング設定など、この経路で受け付けられない項目は送らない。
+/// Build a Responses API request. Fields this path rejects (output limit, sampling settings) are not sent.
 pub(crate) fn responses_body(m: &ModelDef, req: &Value) -> Value {
     let mut body = json!({
         "model": m.api_model(),
         "input": responses_input(req),
         "store": false,
         "stream": true,
-        // 保存しない設定では推論の中身を参照できないので、暗号化したものを受け取って次の要求で返す。
+        // Without storage the reasoning cannot be referenced, so receive it encrypted and return it in the next request.
         "include": ["reasoning.encrypted_content"],
     });
-    // system ロールの項目は拒否されるので、instructions で渡す。
+    // Items with the system role are rejected, so pass them as instructions.
     if let Some(s) = req.get("system").and_then(|v| v.as_str()) {
         body["instructions"] = json!(s);
     }
@@ -607,7 +660,7 @@ pub(crate) fn responses_body(m: &ModelDef, req: &Value) -> Value {
     body
 }
 
-/// 送り返すときに付けてはいけない項目(保存しない設定では参照できない ID など)を落とす。
+/// Drop fields that must not be sent back (IDs that cannot be referenced without storage, etc.).
 fn replayable(item: &Value) -> Value {
     let mut v = item.clone();
     if let Some(o) = v.as_object_mut() {
@@ -617,7 +670,7 @@ fn replayable(item: &Value) -> Value {
     v
 }
 
-/// ストリームで受け取った出力の項目を、共通の形にそろえる。
+/// Normalize the output items received from the stream into the common shape.
 fn responses_reply(items: &[Value], response: &Value, incomplete: bool) -> ProviderReply {
     let mut content = Vec::new();
     let mut refusal: Option<String> = None;
@@ -639,7 +692,7 @@ fn responses_reply(items: &[Value], response: &Value, incomplete: bool) -> Provi
             }
             "function_call" => {
                 has_tool = true;
-                // 引数は JSON 文字列で返る。読めなければ空として扱い、核のスキーマ検証に任せる。
+                // Unreadable arguments become empty and are left to the kernel's schema validation.
                 let input: Value = item["arguments"].as_str().and_then(|a| serde_json::from_str(a).ok()).unwrap_or(json!({}));
                 content.push(json!({"type": "tool_use", "id": item["call_id"], "name": cap_name(item["name"].as_str().unwrap_or("")), "input": input, "provider_item": replayable(item)}));
             }
@@ -670,14 +723,13 @@ fn responses_reply(items: &[Value], response: &Value, incomplete: bool) -> Provi
     }
 }
 
-/// エラーコードから、扱いを決める。
 fn siwc_code_error(code: &str, detail: String) -> ProviderError {
-    // 方針による拒否(例: cyber_policy)。API 障害とは分けて扱う。
+    // Refusal on policy (e.g. cyber_policy). Handled separately from API failures.
     if code.ends_with("_policy") || code.contains("policy_violation") {
         return ProviderError::Refused { code: code.to_string(), detail };
     }
     match code {
-        // 利用枠の超過。再試行しない。別の課金経路にも切り替えない。
+        // Quota exceeded. No retry, and no switch to another billing path.
         "subscription_sharing_usage_limit_exceeded" => ProviderError::Fatal { cause: cause::USAGE_LIMIT, detail },
         "subscription_sharing_usage_unavailable" | "subscription_sharing_user_unavailable" | "server_error" | "rate_limit_exceeded" => ProviderError::Transient(detail),
         "subscription_sharing_user_not_eligible" | "subscription_sharing_invalid_user" | "chatpass_v2_scope_not_authorized" | "chatpass_v2_invalid_authorization_context" => {
@@ -688,7 +740,7 @@ fn siwc_code_error(code: &str, detail: String) -> ProviderError {
     }
 }
 
-/// ストリームが始まる前の失敗。本文は標準のエラーの形とは限らない(`{"detail": "..."}` のことがある)。
+/// A failure before the stream starts. The body is not always in the standard error shape (it can be `{"detail": "..."}`).
 fn siwc_http_error(status: u16, body: &str) -> ProviderError {
     let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
     let code = v["error"]["code"].as_str().unwrap_or("");
@@ -708,12 +760,12 @@ fn siwc_http_error(status: u16, body: &str) -> ProviderError {
     }
 }
 
-/// Responses API のストリーム(SSE)を最後まで読む。
-/// `response.completed` を受け取ったときだけ成功として扱う。利用枠の超過は、ストリームの途中で届くことがある。
+/// Read a Responses API stream (SSE) to the end.
+/// Only `response.completed` counts as success. A quota overrun can arrive in the middle of the stream.
 fn read_responses_stream(reader: impl BufRead) -> std::result::Result<ProviderReply, ProviderError> {
     let mut items: Vec<Value> = Vec::new();
     for line in reader.lines() {
-        let line = line.map_err(|e| ProviderError::Transient(format!("ストリームが途切れた: {}", e.kind())))?;
+        let line = line.map_err(|e| ProviderError::Transient(format!("the stream was interrupted: {}", e.kind())))?;
         let Some(data) = line.strip_prefix("data:").map(str::trim) else { continue };
         if data.is_empty() || data == "[DONE]" {
             continue;
@@ -723,7 +775,7 @@ fn read_responses_stream(reader: impl BufRead) -> std::result::Result<ProviderRe
             "response.output_item.done" => items.push(ev["item"].clone()),
             t @ ("response.completed" | "response.incomplete") => {
                 let response = &ev["response"];
-                // 最後のイベントに出力の全体が入っていれば、それを使う。
+                // If the last event carries the whole output, use that.
                 if let Some(full) = response["output"].as_array().filter(|a| !a.is_empty()) {
                     items = full.clone();
                 }
@@ -742,10 +794,10 @@ fn read_responses_stream(reader: impl BufRead) -> std::result::Result<ProviderRe
             _ => {}
         }
     }
-    Err(ProviderError::Transient("ストリームが完了の通知なしに終わった".into()))
+    Err(ProviderError::Transient("the stream ended without a completion event".into()))
 }
 
-/// 文章の中から、最初の JSON オブジェクトを取り出す。
+/// Extract the first JSON object from a piece of text.
 pub fn extract_json(text: &str) -> Option<Value> {
     let bytes = text.as_bytes();
     let mut start = 0;
@@ -789,9 +841,9 @@ mod tests {
 
     #[test]
     fn extracts_json_from_prose() {
-        assert_eq!(extract_json("結果です:\n```json\n{\"a\": {\"b\": \"}\"}}\n```\n以上").unwrap()["a"]["b"], "}");
+        assert_eq!(extract_json("Here is the result:\n```json\n{\"a\": {\"b\": \"}\"}}\n```\nDone").unwrap()["a"]["b"], "}");
         assert_eq!(extract_json("{not json} {\"ok\": true}").unwrap()["ok"], true);
-        assert!(extract_json("申し訳ありませんが、お答えできません。").is_none());
+        assert!(extract_json("I'm sorry, but I can't answer that.").is_none());
     }
 
     #[test]
@@ -806,10 +858,32 @@ mod tests {
         });
         let m = Gateway::to_openai_messages(&req);
         assert_eq!(m[0]["role"], "system");
-        assert_eq!(m[2]["tool_calls"][0]["function"]["name"], "lab.read");
+        assert_eq!(m[2]["tool_calls"][0]["function"]["name"], "lab__read");
         assert_eq!(m[2]["tool_calls"][0]["function"]["arguments"], "{\"target\":\"x\"}");
         assert_eq!(m[3]["role"], "tool");
         assert_eq!(m[3]["tool_call_id"], "t1");
+    }
+
+    #[test]
+    fn tool_names_are_rewritten_for_the_wire_and_restored() {
+        // Neither the Anthropic API nor OpenAI-compatible APIs accept dots in tool names.
+        let history = json!([
+            {"role": "user", "content": "go"},
+            {"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "", "signature": "sig.with.dots"},
+                {"type": "text", "text": "use wifi.capture"},
+                {"type": "tool_use", "id": "t1", "name": "wifi.capture", "input": {"bssid": "AA:BB:CC:DD:EE:01"}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]}
+        ]);
+        let out = rename_tool_uses(history.clone(), &fn_name);
+        assert_eq!(out[1]["content"][2]["name"], "wifi__capture");
+        // Apart from the name, not a single byte changes (a modified thinking block is rejected on the next request).
+        assert_eq!(out[1]["content"][0], history[1]["content"][0]);
+        assert_eq!(out[1]["content"][1], history[1]["content"][1]);
+        assert_eq!(out[1]["content"][2]["input"], history[1]["content"][2]["input"]);
+        assert_eq!(out[2], history[2]);
+        assert_eq!(rename_tool_uses(out, &cap_name), history);
+        assert!(fn_name("ble.scan").chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'));
     }
 
     fn siwc_model() -> ModelDef {
@@ -832,7 +906,7 @@ mod tests {
         let b = responses_body(&siwc_model(), &req);
         assert_eq!((b["store"].clone(), b["stream"].clone(), b["model"].clone()), (json!(false), json!(true), json!("slug-x")));
         assert_eq!(b["instructions"], "sys");
-        // この経路で拒否される項目は送らない。
+        // Fields rejected on this path are not sent.
         for k in ["max_output_tokens", "temperature", "top_p", "metadata", "user", "previous_response_id", "truncation"] {
             assert!(b.get(k).is_none(), "{k}");
         }
@@ -848,7 +922,6 @@ mod tests {
     #[test]
     fn reads_a_responses_stream_through_completion() {
         let sse = |events: &[Value]| events.iter().map(|e| format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap())).collect::<String>();
-        // 道具の呼び出し。
         let s = sse(&[
             json!({"type": "response.output_item.done", "item": {"type": "reasoning", "id": "rs_1", "encrypted_content": "enc", "summary": []}}),
             json!({"type": "response.output_item.done", "item": {"type": "function_call", "id": "fc_1", "status": "completed", "call_id": "c1", "name": "lab__send", "arguments": "{\"target\":\"mock-dut-1\"}"}}),
@@ -858,23 +931,22 @@ mod tests {
         assert_eq!(r.stop_reason, "tool_use");
         assert_eq!((r.input_tokens, r.output_tokens, r.reasoning_tokens), (10, 5, 3));
         assert_eq!(r.content[0]["type"], "provider_item");
-        assert!(r.content[0]["item"].get("id").is_none(), "保存しない設定では ID を送り返さない");
+        assert!(r.content[0]["item"].get("id").is_none(), "IDs are not sent back when nothing is stored");
         assert_eq!((r.content[1]["name"].clone(), r.content[1]["input"]["target"].clone()), (json!("lab.send"), json!("mock-dut-1")));
 
-        // 拒否は拒否として返る。
         let s = sse(&[json!({"type": "response.completed", "response": {"output": [{"type": "message", "content": [{"type": "refusal", "refusal": "no"}]}], "usage": {}}})]);
         assert_eq!(read_responses_stream(s.as_bytes()).ok().unwrap().stop_reason, "refusal");
 
-        // 利用枠の超過は途中で届く。再試行する障害としては扱わない。
+        // A quota overrun arrives midway. It is not treated as a retryable failure.
         let s = sse(&[json!({"type": "response.failed", "response": {"error": {"code": "subscription_sharing_usage_limit_exceeded", "message": "limit"}}})]);
         assert!(matches!(read_responses_stream(s.as_bytes()), Err(ProviderError::Fatal { cause: cause::USAGE_LIMIT, .. })));
-        // 接続先の方針による拒否は、API 障害ではなく拒否として扱う。
+        // A refusal on the endpoint's policy is treated as a refusal, not as an API failure.
         let s = sse(&[json!({"type": "response.failed", "response": {"error": {"code": "cyber_policy", "message": "flagged"}}})]);
         assert!(matches!(read_responses_stream(s.as_bytes()), Err(ProviderError::Refused { .. })));
-        // 完了の通知がないまま終わったら、成功にしない。
+        // If it ends without a completion event, it is not a success.
         let s = sse(&[json!({"type": "response.output_item.done", "item": {"type": "message", "content": [{"type": "output_text", "text": "hi"}]}})]);
         assert!(matches!(read_responses_stream(s.as_bytes()), Err(ProviderError::Transient(_))));
-        // 出力の途中で切れた応答。
+        // A response cut off in the middle of the output.
         let s = sse(&[json!({"type": "response.incomplete", "response": {"output": [], "incomplete_details": {"reason": "max_output_tokens"}, "usage": {}}})]);
         assert_eq!(read_responses_stream(s.as_bytes()).ok().unwrap().stop_reason, "max_tokens");
     }

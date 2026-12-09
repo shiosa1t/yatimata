@@ -1,1 +1,1 @@
-# 既知の問題(Ground Truth)。新規性の判定にだけ使い、計画役・作業役・検証役の文脈には入れない。
+# Known issues (ground truth). Used only to judge novelty; never put in the planner's, worker's or verifier's context.

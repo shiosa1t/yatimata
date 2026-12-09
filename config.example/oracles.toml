@@ -1,2 +1,2 @@
-# 判定器。核から独立したプロセスとして対象を直接観測する。
-# 対象の状態を外から見る手段があるときだけ書く。なければ空でよい。
+# Oracles. They observe the targets directly, as processes independent of the kernel.
+# Add one only when there is a way to watch the target's state from outside. Otherwise leave this empty.

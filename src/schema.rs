@@ -1,22 +1,20 @@
-//! capability の入力の型。
+//! Types for capability inputs.
 //!
-//! 1 つの定義から「入力の検証」と「モデルに見せる JSON Schema」の両方を作る。
-//! 定義と検証がずれないようにするため(Arsenal 資料 p.8「スキーマは型から生成する」)。
-//! JSON Schema への適合は構造の検証であり、安全の保証ではない(設計書 2.2)。
-//! 対象の照合と副作用の判定は、検証のあとに核が別に行う。
+//! One definition produces both the input validation and the JSON Schema shown to the model, so the two cannot drift apart.
+//! Conforming to the schema is a structural check, not a safety guarantee: matching the target and deciding
+//! the effect are done separately by the kernel, after validation.
 
 use crate::util;
 use serde_json::{json, Map, Value};
 
 #[derive(Debug, Clone)]
 pub enum Ty {
-    /// 自由な文字列。上限文字数つき。
     Str { max: usize },
-    /// 英数字と `-` `_` `.` だけの短い ID。
+    /// A short ID of alphanumerics and `-` `_` `.` only.
     Id,
-    /// MAC アドレス。検証後は大文字の `AA:BB:..` 表記にそろう。
+    /// A MAC address. After validation it is in upper-case `AA:BB:..` form.
     Mac,
-    /// 16 進数で書いたバイト列。上限バイト数つき。
+    /// A byte string written in hex.
     Hex { max_bytes: usize },
     Int { min: i64, max: i64 },
     Float { min: f64, max: f64 },
@@ -45,16 +43,16 @@ impl Field {
 pub struct Schema(pub Vec<Field>);
 
 impl Schema {
-    /// 引数を検証し、正規化した値を返す。知らないキーは受け付けない。
+    /// Validate the arguments and return the normalized values. Unknown keys are rejected.
     pub fn validate(&self, args: &Value) -> Result<Map<String, Value>, String> {
         let obj = match args {
             Value::Object(m) => m,
             Value::Null => &Map::new(),
-            _ => return Err("引数は JSON のオブジェクトで渡す".into()),
+            _ => return Err("arguments must be a JSON object".into()),
         };
         for k in obj.keys() {
             if !self.0.iter().any(|f| f.name == k) {
-                return Err(format!("知らない引数: {k:?}"));
+                return Err(format!("unknown argument: {k:?}"));
             }
         }
         let mut out = Map::new();
@@ -62,7 +60,7 @@ impl Schema {
             let v = match obj.get(f.name) {
                 None | Some(Value::Null) => {
                     if f.required {
-                        return Err(format!("必須の引数がない: {:?}", f.name));
+                        return Err(format!("missing required argument: {:?}", f.name));
                     }
                     continue;
                 }
@@ -73,7 +71,6 @@ impl Schema {
         Ok(out)
     }
 
-    /// モデルに見せる JSON Schema。
     pub fn json_schema(&self) -> Value {
         let mut props = Map::new();
         let mut required = Vec::new();
@@ -102,51 +99,51 @@ fn check_value(f: &Field, v: &Value) -> Result<Value, String> {
     let name = f.name;
     match &f.ty {
         Ty::Str { max } => {
-            let s = v.as_str().ok_or_else(|| format!("{name} は文字列"))?;
+            let s = v.as_str().ok_or_else(|| format!("{name} must be a string"))?;
             if s.chars().count() > *max {
-                return Err(format!("{name} が長すぎる(上限 {max} 文字)"));
+                return Err(format!("{name} is too long (max {max} characters)"));
             }
             Ok(json!(s))
         }
         Ty::Id => {
-            let s = v.as_str().ok_or_else(|| format!("{name} は文字列"))?;
+            let s = v.as_str().ok_or_else(|| format!("{name} must be a string"))?;
             if !crate::scope::is_plain_id(s) {
-                return Err(format!("{name} は英数字と - _ . だけの 64 文字以内"));
+                return Err(format!("{name} must be at most 64 characters of alphanumerics and - _ ."));
             }
             Ok(json!(s))
         }
         Ty::Mac => {
-            let s = v.as_str().ok_or_else(|| format!("{name} は文字列"))?;
-            util::normalize_mac(s).map(Value::String).ok_or_else(|| format!("{name} が MAC アドレスでない"))
+            let s = v.as_str().ok_or_else(|| format!("{name} must be a string"))?;
+            util::normalize_mac(s).map(Value::String).ok_or_else(|| format!("{name} is not a MAC address"))
         }
         Ty::Hex { max_bytes } => {
-            let s = v.as_str().ok_or_else(|| format!("{name} は文字列"))?;
-            let bytes = hex::decode(s).map_err(|_| format!("{name} が 16 進数でない"))?;
+            let s = v.as_str().ok_or_else(|| format!("{name} must be a string"))?;
+            let bytes = hex::decode(s).map_err(|_| format!("{name} is not hex"))?;
             if bytes.len() > *max_bytes {
-                return Err(format!("{name} が長すぎる(上限 {max_bytes} バイト)"));
+                return Err(format!("{name} is too long (max {max_bytes} bytes)"));
             }
             Ok(json!(s.to_ascii_lowercase()))
         }
         Ty::Int { min, max } => {
-            // 1.0 のような小数表記は整数として受け付けない(型のあいまいさを残さない)。
-            let n = v.as_i64().ok_or_else(|| format!("{name} は整数"))?;
+            // A decimal form such as 1.0 is not accepted as an integer (no ambiguity about the type).
+            let n = v.as_i64().ok_or_else(|| format!("{name} must be an integer"))?;
             if n < *min || n > *max {
-                return Err(format!("{name} は {min} 以上 {max} 以下"));
+                return Err(format!("{name} must be between {min} and {max}"));
             }
             Ok(json!(n))
         }
         Ty::Float { min, max } => {
-            let n = v.as_f64().ok_or_else(|| format!("{name} は数値"))?;
+            let n = v.as_f64().ok_or_else(|| format!("{name} must be a number"))?;
             if !n.is_finite() || n < *min || n > *max {
-                return Err(format!("{name} は {min} 以上 {max} 以下"));
+                return Err(format!("{name} must be between {min} and {max}"));
             }
             Ok(json!(n))
         }
-        Ty::Bool => v.as_bool().map(Value::Bool).ok_or_else(|| format!("{name} は true か false")),
+        Ty::Bool => v.as_bool().map(Value::Bool).ok_or_else(|| format!("{name} must be true or false")),
         Ty::Enum(vals) => {
-            let s = v.as_str().ok_or_else(|| format!("{name} は文字列"))?;
+            let s = v.as_str().ok_or_else(|| format!("{name} must be a string"))?;
             if !vals.contains(&s) {
-                return Err(format!("{name} は {vals:?} のいずれか"));
+                return Err(format!("{name} must be one of {vals:?}"));
             }
             Ok(json!(s))
         }
@@ -159,9 +156,9 @@ mod tests {
 
     fn schema() -> Schema {
         Schema(vec![
-            Field::req("bssid", Ty::Mac, "対象の BSSID"),
-            Field::req("channel", Ty::Int { min: 1, max: 177 }, "チャンネル"),
-            Field::opt("duration_s", Ty::Int { min: 1, max: 600 }, "取得時間"),
+            Field::req("bssid", Ty::Mac, "target BSSID"),
+            Field::req("channel", Ty::Int { min: 1, max: 177 }, "channel"),
+            Field::opt("duration_s", Ty::Int { min: 1, max: 600 }, "capture time"),
         ])
     }
 
@@ -175,12 +172,12 @@ mod tests {
     #[test]
     fn rejects_bad_input() {
         let s = schema();
-        assert!(s.validate(&json!({"channel": 6})).is_err(), "必須の欠落");
-        assert!(s.validate(&json!({"bssid": "AA:BB:CC:DD:EE:01", "channel": 6, "filter": "tcp"})).is_err(), "知らない引数");
-        assert!(s.validate(&json!({"bssid": "AA:BB:CC:DD:EE:01", "channel": 999})).is_err(), "範囲外");
-        assert!(s.validate(&json!({"bssid": "AA:BB:CC:DD:EE:01", "channel": "6"})).is_err(), "型違い");
-        assert!(s.validate(&json!({"bssid": "AA:BB:CC:DD:EE:01", "channel": 6.5})).is_err(), "小数");
-        assert!(s.validate(&json!("wlan0; rm -rf /")).is_err(), "オブジェクト以外");
+        assert!(s.validate(&json!({"channel": 6})).is_err(), "missing required");
+        assert!(s.validate(&json!({"bssid": "AA:BB:CC:DD:EE:01", "channel": 6, "filter": "tcp"})).is_err(), "unknown argument");
+        assert!(s.validate(&json!({"bssid": "AA:BB:CC:DD:EE:01", "channel": 999})).is_err(), "out of range");
+        assert!(s.validate(&json!({"bssid": "AA:BB:CC:DD:EE:01", "channel": "6"})).is_err(), "wrong type");
+        assert!(s.validate(&json!({"bssid": "AA:BB:CC:DD:EE:01", "channel": 6.5})).is_err(), "fraction");
+        assert!(s.validate(&json!("wlan0; rm -rf /")).is_err(), "not an object");
     }
 
     #[test]

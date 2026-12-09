@@ -1,38 +1,36 @@
-//! 副作用ラベル(設計書 6.2、Arsenal 資料「副作用ラベルは 4 段階」)。
+//! Effect labels, six levels in all.
 //!
-//! ラベルはツール名ではなく、実際に起きる副作用で決める。迷ったら強い方を付ける。
-//! Arsenal 資料の 4 段階(受動/送信/変更/破壊)に、設計書 6.2 の
-//! 「オフライン解析」と「永続的な書き込み」を足した 6 段階で持つ。
+//! A label is decided by the effect that actually happens, not by the tool's name. When in doubt, use the stronger one.
 
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Effect {
-    /// 取得済みデータの解析。実機にも電波にも触れない。
+    /// Analysis of data already captured. Touches neither the device nor the air.
     Offline,
-    /// 受信と読み取りのみ。何も送らない。
+    /// Receive and read only. Sends nothing.
     Passive,
-    /// 電波やパケットを送る。
+    /// Sends radio signals or packets.
     Transmit,
-    /// 元に戻せる形で対象の状態を変える。
+    /// Changes the target's state in a way that can be undone.
     Modify,
-    /// 対象に残る書き込み。
+    /// A write that stays on the target.
     PersistentWrite,
-    /// 元に戻せない変更。
+    /// A change that cannot be undone.
     Destructive,
 }
 
-/// ラベルごとの扱い(設計書 6.2 の表)。
+/// How each label is handled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Gate {
-    /// 自動許可(スコープ内であること)。
+    /// Allowed automatically (as long as it is in scope).
     Auto,
-    /// 明示的な事前承認。操作・対象・引数・期限に束縛する。
+    /// Explicit prior approval, bound to the operation, target, arguments and expiry.
     Approval,
-    /// 個別承認。引数まで完全一致する承認を 1 回ごとに要する。
+    /// Individual approval: each use needs an approval that matches the arguments exactly.
     IndividualApproval,
-    /// 原則禁止。承認があっても実行しない。
+    /// Forbidden in principle. Not executed even with an approval.
     Forbidden,
 }
 
@@ -69,12 +67,12 @@ impl Effect {
         })
     }
 
-    /// 実機や電波に触れるか。触れる操作は「意図 → 実行 → 結果」の順で記録する。
+    /// Whether it touches a device or the air. Such operations are recorded as "intent → execution → outcome".
     pub fn touches_target(self) -> bool {
         self != Effect::Offline
     }
 
-    /// 状態を変えうるか。成否不明のとき自動で再実行してはいけない操作(設計書 3.3、5.2 L4)。
+    /// Whether it can change state. Such operations must not be re-run automatically when the outcome is unknown.
     pub fn changes_state(self) -> bool {
         self >= Effect::Transmit
     }
@@ -86,7 +84,7 @@ impl std::fmt::Display for Effect {
     }
 }
 
-/// データ分類(設計書 2.2)。Model Gateway が送信の可否を決めるのに使う。
+/// Data classes. The Model Gateway uses them to decide what may be sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DataClass {

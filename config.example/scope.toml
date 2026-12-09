@@ -1,23 +1,23 @@
-# 許可範囲。オペレーターが書く。モデルには書けない。
-# 核は起動時に一度だけ読み、実行中は変えない。このファイルのハッシュが実行の記録に残る。
-# ここに無い対象・帯域・副作用は、モデルの判断に関係なく機械的に拒否される。
+# The scope. Written by the operator; models cannot write it.
+# The kernel reads it once at start and never changes it during a run. The hash of this file is recorded with each run.
+# Any target, band or effect not listed here is refused mechanically, whatever a model decides.
 #
-# !!! 書いてよいのは、自分が検査する権限を持つ機材だけ。
+# !!! List only equipment you are authorized to test.
 
 [targets]
-# 診断してよい Wi-Fi の BSSID。
+# Wi-Fi BSSIDs that may be examined.
 bssid = []
-# 診断してよい端末の MAC。
+# Station MAC addresses that may be examined.
 mac = []
 
 [radio]
 band = "2.4GHz"
 channels = [1, 6, 11]
-# SDR で受信してよい周波数範囲(MHz)。受信のみ。
+# Frequency ranges the SDR may receive (MHz). Receive only.
 sdr_rx_mhz = []
 
 [limits]
-# 副作用の上限。"passive" は受信専用。
+# Effect ceiling. "passive" means receive-only.
 max_effect = "passive"
 run_time = "2h"
 capture_size = "64MB"
@@ -26,12 +26,6 @@ op_time = "60s"
 [data]
 default_class = "restricted"
 
-# 画面(yatimata console)に出す表示名。資産 ID → 名前。強制には使わない。
+# Display names for the console (asset ID = name). Not used for enforcement.
 [names]
 
-# モニター(受信した電波を画面で見続ける機能)で、対象のほかに見せてよいもの。
-# スペクトラムと、上に書いた BSSID のビーコンは、書かなくても出る。
-# 下の 2 つは、対象ではない周りの機器の識別子と名前が画面に出る。どちらも受信だけで、中身は保存しない。
-[monitor]
-wifi_survey = false
-ble_adv = false

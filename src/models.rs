@@ -1,10 +1,9 @@
-//! モデルの割り当て表(models.toml)と、Model Gateway 用の通行証。
+//! Model manifest (models.toml) and the pass for the Model Gateway.
 //!
-//! 役割とモデルの対応は設計に固定せず、このファイルに分ける。モデル ID、接続方式、
-//! 文脈長、単価は実験のマニフェストとして、ハッシュを実行の記録に残す(設計書 7.1)。
-//!
-//! 通行証は核が仕事ごとに署名して作業役に渡す。役割・データ分類・使うモデルが
-//! 入っており、作業役が書き換えると署名が合わなくなる。API キーは作業役には渡さない。
+//! The mapping from roles to models is configuration, not code. Model IDs, connection method, context length
+//! and prices form the experiment's manifest, whose hash is recorded with each run.
+//! The kernel signs a pass per job and hands it to the worker. It carries the role, the data class and the model
+//! to use; if the worker alters it, the signature check fails. API keys are never given to the worker.
 
 use crate::effect::DataClass;
 use crate::util;
@@ -18,42 +17,42 @@ use std::path::Path;
 #[serde(deny_unknown_fields)]
 pub struct ModelDef {
     pub id: String,
-    /// `anthropic` / `openai_compat` / `openai_siwc`(ChatGPT プランの利用枠) / `scripted`
+    /// `anthropic` / `openai_compat` / `openai_siwc` (ChatGPT plan quota) / `scripted`
     pub provider: String,
-    /// モデルの系統。検証役には、発見側と別の系統を割り当てる。
+    /// Model family. The verifier gets a different family from the finder.
     pub family: String,
     #[serde(default)]
     pub endpoint: Option<String>,
-    /// API に渡すモデル名。省略時は id。
+    /// Model name passed to the API. Defaults to id.
     #[serde(default)]
     pub api_model: Option<String>,
-    /// 認証情報を持つ環境変数の名前。Gateway のプロセスだけが読む。
+    /// Name of the environment variable holding the credential. Only the Gateway process reads it.
     #[serde(default)]
     pub auth_env: Option<String>,
-    /// 認証情報を置いたファイル。短期トークンを外部の仕組みが更新する場合に使う。呼び出しごとに読み直す。
+    /// File holding the credential. Used when an external mechanism refreshes a short-lived token. Re-read on every call.
     #[serde(default)]
     pub auth_file: Option<String>,
-    /// 認証情報の送り方。`x-api-key`(既定)か `bearer`。
+    /// How the credential is sent: `x-api-key` (default) or `bearer`.
     #[serde(default)]
     pub auth_scheme: Option<String>,
-    /// このモデルに送ってよいデータ分類の上限。
+    /// Highest data class that may be sent to this model.
     pub max_data_class: String,
     #[serde(default)]
     pub context_tokens: Option<u64>,
     #[serde(default)]
     pub max_output_tokens: Option<u64>,
-    /// 単価(100 万トークンあたりのドル)。
+    /// Price (US dollars per million tokens).
     #[serde(default)]
     pub price_in_per_mtok: Option<f64>,
     #[serde(default)]
     pub price_out_per_mtok: Option<f64>,
-    /// 推論の強さ(`openai_siwc` 用。省略時はモデルの既定)。
+    /// Reasoning effort (for `openai_siwc`; defaults to the model's default).
     #[serde(default)]
     pub reasoning_effort: Option<String>,
-    /// `scripted` 用の台本ファイル。
+    /// Script file for `scripted`.
     #[serde(default)]
     pub script: Option<String>,
-    /// 無人運用に使ってよいか。公式に非対話の認証手段がない接続先は false にする。
+    /// Whether it may be used unattended. Set to false for endpoints without an official non-interactive login.
     #[serde(default = "yes")]
     pub unattended: bool,
 }
@@ -73,7 +72,7 @@ struct RolesFile {
     verifier: Vec<String>,
     #[serde(default)]
     summarizer: Vec<String>,
-    /// 画面のアシスタント。記録を読んで画面を動かすだけで、機器には触れない。
+    /// The screen assistant. It only reads records and moves the screen; it never touches devices.
     #[serde(default)]
     assistant: Vec<String>,
 }
@@ -112,49 +111,49 @@ impl Manifest {
         if !path.exists() {
             return Ok(Manifest { sha256: util::sha256_hex(b""), ..Default::default() });
         }
-        let text = std::fs::read_to_string(path).with_context(|| format!("モデルの割り当て表が読めない: {}", path.display()))?;
+        let text = std::fs::read_to_string(path).with_context(|| format!("cannot read the model manifest: {}", path.display()))?;
         Self::parse(&text)
     }
 
     pub fn parse(text: &str) -> Result<Manifest> {
-        let f: ManifestFile = toml::from_str(text).context("モデルの割り当て表の書式が不正")?;
+        let f: ManifestFile = toml::from_str(text).context("malformed model manifest")?;
         for m in &f.model {
             if !crate::scope::is_plain_id(&m.id) {
-                bail!("モデル ID に使えない文字がある: {:?}", m.id);
+                bail!("model id contains characters that are not allowed: {:?}", m.id);
             }
             if DataClass::parse(&m.max_data_class).is_none() {
-                bail!("モデル {} の max_data_class が不正", m.id);
+                bail!("invalid max_data_class for model {}", m.id);
             }
             match m.provider.as_str() {
                 "anthropic" | "openai_compat" => {
-                    let ep = m.endpoint.as_deref().ok_or_else(|| anyhow!("モデル {} に endpoint がない", m.id))?;
-                    // local_only のデータを受けるモデル以外は、暗号化された接続に限る。
+                    let ep = m.endpoint.as_deref().ok_or_else(|| anyhow!("model {} has no endpoint", m.id))?;
+                    // Except for models that receive local_only data, only encrypted connections are allowed.
                     let local = ep.starts_with("http://127.0.0.1") || ep.starts_with("http://localhost") || ep.starts_with("http://[::1]");
                     if !ep.starts_with("https://") && !local {
-                        bail!("モデル {} の endpoint は https か、このホスト自身に限る", m.id);
+                        bail!("the endpoint of model {} must be https or this host itself", m.id);
                     }
                 }
                 "openai_siwc" => {
-                    // 接続先は固定。ChatGPT プランの利用枠で呼べるのは、公開の Responses API だけ。
+                    // The endpoint is fixed. Only the public Responses API can be called on the ChatGPT plan quota.
                     if m.endpoint.as_deref().map(|e| e != crate::siwc::RESPONSES_URL).unwrap_or(false) {
-                        bail!("モデル {} の endpoint は {} に限る(省略できる)", m.id, crate::siwc::RESPONSES_URL);
+                        bail!("the endpoint of model {} must be {} (it may be omitted)", m.id, crate::siwc::RESPONSES_URL);
                     }
                 }
                 "scripted" => {
                     if m.script.is_none() {
-                        bail!("モデル {} に script がない", m.id);
+                        bail!("model {} has no script", m.id);
                     }
                 }
-                other => bail!("モデル {} の provider が不正: {other:?}", m.id),
+                other => bail!("invalid provider for model {}: {other:?}", m.id),
             }
         }
-        // 系統(family)は、検証役を発見側と別のモデルにするための札。
-        // 同じ接続先の同じモデルに別の系統を名乗らせると、同じモデルが「独立した検証役」として通ってしまう。
+        // The family is the label that keeps the verifier on a different model from the finder.
+        // If the same model at the same endpoint could claim another family, it would pass as an "independent verifier".
         for (i, a) in f.model.iter().enumerate() {
             for b in &f.model[i + 1..] {
                 if a.provider == b.provider && a.endpoint == b.endpoint && a.api_model() == b.api_model() && a.family != b.family {
                     bail!(
-                        "モデル {} と {} は同じ接続先の同じモデル({})なのに、系統が違う({} / {})。同じモデルは同じ系統にすること",
+                        "models {} and {} are the same model at the same endpoint ({}) but claim different families ({} / {}). The same model must have the same family",
                         a.id,
                         b.id,
                         a.api_model(),
@@ -167,7 +166,7 @@ impl Manifest {
         let known = |ids: &[String], role: &str| -> Result<()> {
             for id in ids {
                 if !f.model.iter().any(|m| m.id == *id) {
-                    bail!("役割 {role} に、定義のないモデル {id} が割り当てられている");
+                    bail!("role {role} is assigned an undefined model {id}");
                 }
             }
             Ok(())
@@ -203,11 +202,9 @@ impl Manifest {
         }
     }
 
-    /// 役割に割り当てるモデルを選ぶ。
-    ///
-    /// - データ分類を送れないモデルは除く(local_only はローカルモデルにしか行かない)。
-    /// - `exclude_family` と同じ系統は除く(検証役を発見側と別系統にする)。
-    /// - 候補が複数あれば `key` で振り分ける(作業役を 2 つのモデルに半々で割る)。
+    /// Pick the model for a role. Models that may not receive the data class are excluded (local_only only goes
+    /// to local models), as are models of `exclude_family` (keeps the verifier on a different family from the finder).
+    /// With several candidates, `key` spreads the choice (splits the worker half and half between two models).
     pub fn pick(&self, role: &str, key: &str, class: DataClass, exclude_family: Option<&str>) -> Option<&ModelDef> {
         let ok: Vec<&ModelDef> = self
             .candidates(role)
@@ -225,8 +222,6 @@ impl Manifest {
     }
 }
 
-// ---------- Gateway の通行証 ----------
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Claims {
     pub run_id: String,
@@ -234,7 +229,7 @@ pub struct Claims {
     pub role: String,
     pub data_class: String,
     pub model_id: String,
-    /// 期限(UTC ナノ秒)。
+    /// Expiry (UTC nanoseconds).
     pub exp_utc_ns: i64,
     pub nonce: String,
 }
@@ -242,42 +237,42 @@ pub struct Claims {
 type HmacSha256 = Hmac<Sha256>;
 
 fn mac(key: &[u8], data: &[u8]) -> Vec<u8> {
-    let mut m = HmacSha256::new_from_slice(key).expect("HMAC は任意の長さの鍵を受け付ける");
+    let mut m = HmacSha256::new_from_slice(key).expect("HMAC accepts keys of any length");
     m.update(data);
     m.finalize().into_bytes().to_vec()
 }
 
-/// 核と Gateway が共有する鍵を読む。無ければ作る(所有者だけが読める)。
+/// Read the key shared by the kernel and the Gateway. Create it if missing (readable by the owner only).
 pub fn load_or_create_key(path: &Path) -> Result<Vec<u8>> {
     if let Ok(s) = std::fs::read_to_string(path) {
-        return hex::decode(s.trim()).map_err(|_| anyhow!("Gateway の鍵が壊れている"));
+        return hex::decode(s.trim()).map_err(|_| anyhow!("the Gateway key is corrupt"));
     }
     use std::os::unix::fs::OpenOptionsExt;
     let key = util::new_token();
-    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path).with_context(|| format!("Gateway の鍵を作れない: {}", path.display()))?;
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path).with_context(|| format!("cannot create the Gateway key: {}", path.display()))?;
     std::io::Write::write_all(&mut f, key.as_bytes())?;
     Ok(hex::decode(key)?)
 }
 
 pub fn sign_claims(key: &[u8], c: &Claims) -> String {
-    let body = hex::encode(serde_json::to_vec(c).expect("通行証は JSON にできる"));
+    let body = hex::encode(serde_json::to_vec(c).expect("a pass serializes to JSON"));
     format!("{body}.{}", hex::encode(mac(key, body.as_bytes())))
 }
 
 pub fn verify_claims(key: &[u8], token: &str, now_utc_ns: i64) -> Result<Claims> {
-    let (body, sig) = token.split_once('.').ok_or_else(|| anyhow!("通行証の形式が不正"))?;
-    let sig = hex::decode(sig).map_err(|_| anyhow!("通行証の署名が不正"))?;
+    let (body, sig) = token.split_once('.').ok_or_else(|| anyhow!("malformed pass"))?;
+    let sig = hex::decode(sig).map_err(|_| anyhow!("malformed pass signature"))?;
     if !util::ct_eq(&mac(key, body.as_bytes()), &sig) {
-        bail!("通行証の署名が一致しない");
+        bail!("pass signature mismatch");
     }
-    let c: Claims = serde_json::from_slice(&hex::decode(body)?).context("通行証の中身が読めない")?;
+    let c: Claims = serde_json::from_slice(&hex::decode(body)?).context("cannot read the pass")?;
     if now_utc_ns >= c.exp_utc_ns {
-        bail!("通行証の期限が切れている");
+        bail!("the pass has expired");
     }
     Ok(c)
 }
 
-/// Gateway から核への報告に付ける証明。鍵を知っているプロセスだけが作れる。
+/// Proof attached to reports from the Gateway to the kernel. Only a process that knows the key can produce it.
 pub fn proof(key: &[u8], method: &str, body: &serde_json::Value) -> String {
     hex::encode(mac(key, format!("{method}|{body}").as_bytes()))
 }
@@ -324,16 +319,16 @@ max_data_class = "local_only"
     #[test]
     fn picks_by_class_and_family() {
         let m = Manifest::parse(SAMPLE).unwrap();
-        // restricted を送れない work-b は選ばれない
+        // work-b, which may not receive restricted data, is not chosen
         for key in ["a", "b", "c", "d"] {
             assert_eq!(m.pick("worker", key, DataClass::Restricted, None).unwrap().id, "work-a");
         }
-        // public なら 2 つに振り分けられる
+        // public data is spread over the two
         let ids: std::collections::BTreeSet<_> = (0..40).map(|i| m.pick("worker", &format!("job-{i}"), DataClass::Public, None).unwrap().id.clone()).collect();
         assert_eq!(ids.len(), 2);
-        // 検証役は発見側と別系統
+        // the verifier is on a different family from the finder
         assert_eq!(m.pick("verifier", "x", DataClass::Public, Some("fam-b")).unwrap().id, "ver-c");
-        // local_only はローカルモデルにしか行かない
+        // local_only only goes to the local model
         assert_eq!(m.pick("verifier", "x", DataClass::LocalOnly, None).unwrap().id, "ver-c");
         assert!(m.pick("worker", "x", DataClass::LocalOnly, None).is_none());
     }
@@ -342,7 +337,7 @@ max_data_class = "local_only"
     fn rejects_unsafe_manifest() {
         assert!(Manifest::parse(&SAMPLE.replace("planner = [\"plan-a\"]", "planner = [\"missing\"]")).is_err());
         let http = "[[model]]\nid=\"x\"\nprovider=\"anthropic\"\nfamily=\"a\"\nendpoint=\"http://example.com/v1\"\nmax_data_class=\"public\"\n";
-        assert!(Manifest::parse(http).is_err(), "平文の外部接続は受け付けない");
+        assert!(Manifest::parse(http).is_err(), "plaintext external endpoints are not accepted");
         assert!(Manifest::parse(&http.replace("http://example.com", "http://127.0.0.1:8000")).is_ok());
     }
 
@@ -352,9 +347,9 @@ max_data_class = "local_only"
         let c = Claims { run_id: "run-1".into(), job_id: Some("job-1".into()), role: "worker".into(), data_class: "local_only".into(), model_id: "ver-c".into(), exp_utc_ns: 2_000, nonce: "n".into() };
         let t = sign_claims(&key, &c);
         assert_eq!(verify_claims(&key, &t, 1_000).unwrap(), c);
-        assert!(verify_claims(&key, &t, 3_000).is_err(), "期限切れ");
+        assert!(verify_claims(&key, &t, 3_000).is_err(), "expired");
         assert!(verify_claims(b"other-key", &t, 1_000).is_err());
-        // データ分類を書き換えた通行証は通らない
+        // a pass with an altered data class does not pass
         let mut forged = c.clone();
         forged.data_class = "public".into();
         let forged_body = hex::encode(serde_json::to_vec(&forged).unwrap());

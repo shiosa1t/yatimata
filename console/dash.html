@@ -1,24 +1,40 @@
 <!doctype html>
-<html lang="ja">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="yatimata-token" content="__TOKEN__">
 <title>Yatimata</title>
 <link rel="icon" type="image/png" href="favicon.png">
-<!-- 書体はなくても動きます。オフラインでは端末の書体で表示されます。 -->
+<!-- Fonts are optional; offline, the system fonts are used. -->
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=Noto+Sans+JP:wght@400;500;700&amp;family=JetBrains+Mono:wght@400&amp;display=swap">
 <link rel="stylesheet" href="dash.css">
+<link rel="stylesheet" href="assist.css">
 </head>
-<body>
+<body data-page="dashboard">
 <header>
   <img id="logo" src="logo.svg" alt="Yatimata" width="162" height="24">
   <span class="grow"></span>
-  <a class="btn ghost" href="monitor" title="受信した電波を見る(スペクトラム、Wi-Fi の AP、BLE の広告)">モニター</a>
-  <a class="btn ghost" href="p/main/setup">はじめに</a>
+  <a class="btn ghost" href="monitor" title="Live view of what the devices receive"><svg class="ico" aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12h4l3-8 4 16 3-8h6"/></svg>Monitor</a>
+  <a class="btn ghost" href="settings" title="Devices, models and monitor (shared by all projects)"><svg class="ico" aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>Settings</a>
 </header>
-<section id="totals" aria-label="全体"></section>
+<section id="totals" aria-label="Totals"></section>
 <p id="notice" class="note" role="status"></p>
 <main id="projects"></main>
+<section id="create" aria-label="New project">
+  <button type="button" class="btn" id="createAsk">Set up a project with the assistant</button>
+  <button type="button" class="btn ghost" id="createOpen">+ New project</button>
+  <form id="createForm" hidden>
+    <label>Name<input type="text" id="newName" maxlength="40" autocomplete="off" placeholder="Lab router"></label>
+    <label class="check"><input type="checkbox" id="newDefaults" checked> Use the default settings (global devices and models)</label>
+    <button type="submit" class="btn">Create</button>
+    <button type="button" class="btn ghost" id="createCancel">Cancel</button>
+    <span class="note" id="createNote" role="status"></span>
+  </form>
+  <p class="note" id="createHelp"></p>
+</section>
+<script src="i18n.js"></script>
 <script src="dash.js"></script>
+<script src="assist.js"></script>
 </body>
 </html>

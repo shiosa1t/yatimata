@@ -1,15 +1,13 @@
-//! 時刻・ID・ハッシュなどの共通部品。
+//! Shared pieces: time, IDs, hashes.
 //!
-//! 時間は種類を分けて扱う(設計書 3.3 / 5.2)。
-//! - 制限時間の執行: Pi 側の単調増加時計(`mono_ns`、CLOCK_BOOTTIME)
-//! - 監査: UTC(`utc_ns`)
-//! - 対象由来の時刻: 信用しない前提で、別フィールドに保存する
+//! Time is handled by kind: time limits use the host's monotonic clock (`mono_ns`, CLOCK_BOOTTIME), audit uses
+//! UTC (`utc_ns`), and times that come from the target are not trusted and are stored in a separate field.
 
 use anyhow::{anyhow, bail, Result};
 use sha2::{Digest, Sha256};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// UTC の現在時刻(ナノ秒)。監査用。制限時間の判定には使わない。
+/// The current UTC time (nanoseconds). For audit. Not used to judge time limits.
 pub fn utc_ns() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -17,14 +15,14 @@ pub fn utc_ns() -> i64 {
         .unwrap_or(0)
 }
 
-/// 単調増加時計(ナノ秒)。サスペンド中も進む CLOCK_BOOTTIME を使う。
-/// 再起動をまたぐと 0 に戻るので、必ず `boot_id` と組で保存する。
+/// The monotonic clock (nanoseconds). Uses CLOCK_BOOTTIME, which keeps advancing during suspend.
+/// It goes back to 0 across a reboot, so always store it together with `boot_id`.
 pub fn mono_ns() -> i64 {
     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    // SAFETY: ts は有効な timespec への排他参照。
+    // SAFETY: ts is an exclusive reference to a valid timespec.
     let rc = unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) };
     if rc != 0 {
-        // CLOCK_BOOTTIME が無い環境では CLOCK_MONOTONIC に落とす。
+        // Fall back to CLOCK_MONOTONIC where CLOCK_BOOTTIME does not exist.
         unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
     }
     ts.tv_sec as i64 * 1_000_000_000 + ts.tv_nsec as i64
@@ -34,7 +32,7 @@ pub fn mono_ms() -> i64 {
     mono_ns() / 1_000_000
 }
 
-/// ホストの起動ごとに変わる ID。単調時計の値がどの起動のものかを区別する。
+/// An ID that changes at every boot; tells which boot a monotonic clock value belongs to.
 pub fn boot_id() -> String {
     std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
         .map(|s| s.trim().to_string())
@@ -43,16 +41,16 @@ pub fn boot_id() -> String {
 
 fn random_bytes(n: usize) -> Vec<u8> {
     let mut b = vec![0u8; n];
-    getrandom::getrandom(&mut b).expect("OS の乱数源が使えない");
+    getrandom::getrandom(&mut b).expect("the OS random source is unavailable");
     b
 }
 
-/// `job-1a2b3c4d5e6f` の形の ID。
+/// An ID of the form `job-1a2b3c4d5e6f`.
 pub fn new_id(prefix: &str) -> String {
     format!("{}-{}", prefix, hex::encode(random_bytes(6)))
 }
 
-/// capability の行使に使う秘密の文字列(256 ビット)。
+/// The secret string (256 bits) used to exercise a capability.
 pub fn new_token() -> String {
     hex::encode(random_bytes(32))
 }
@@ -61,7 +59,7 @@ pub fn sha256_hex(data: &[u8]) -> String {
     hex::encode(Sha256::digest(data))
 }
 
-/// 定数時間の比較。トークンのハッシュ照合に使う。
+/// Constant-time comparison. Used to match token hashes.
 pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -69,7 +67,7 @@ pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-// ---- 暦の変換(外部クレートを増やさないため自前) ----
+// Calendar conversion, written here to avoid adding an external crate.
 
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
@@ -93,7 +91,7 @@ fn civil_from_days(z: i64) -> (i64, i64, i64) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
-/// ナノ秒の UTC を `2026-12-10T10:02:11.123Z` にする。
+/// Turn UTC nanoseconds into `2026-12-10T10:02:11.123Z`.
 pub fn rfc3339(ns: i64) -> String {
     let secs = ns.div_euclid(1_000_000_000);
     let ms = ns.rem_euclid(1_000_000_000) / 1_000_000;
@@ -112,11 +110,10 @@ pub fn rfc3339(ns: i64) -> String {
     )
 }
 
-/// `2026-12-31T00:00:00Z` を UTC ナノ秒にする。承認の期限に使う。
-/// タイムゾーンは `Z` だけを受け付ける(あいまいさを残さないため)。
+/// Turn `2026-12-31T00:00:00Z` into UTC nanoseconds. Only the `Z` time zone is accepted, to leave no ambiguity.
 pub fn parse_rfc3339(s: &str) -> Result<i64> {
     let s = s.trim();
-    let bad = || anyhow!("時刻の形式が不正: {s:?}(例 2026-12-31T00:00:00Z)");
+    let bad = || anyhow!("invalid time format: {s:?} (example: 2026-12-31T00:00:00Z)");
     if !s.ends_with('Z') || s.len() < 20 {
         return Err(bad());
     }
@@ -132,7 +129,7 @@ pub fn parse_rfc3339(s: &str) -> Result<i64> {
     Ok((days_from_civil(y, mo, d) * 86400 + h * 3600 + mi * 60 + se) * 1_000_000_000)
 }
 
-/// `30m` `20s` `500ms` `2h` をミリ秒にする。
+/// Turn `30m` `20s` `500ms` `2h` into milliseconds.
 pub fn parse_duration_ms(s: &str) -> Result<i64> {
     let s = s.trim();
     let (num, mul) = if let Some(n) = s.strip_suffix("ms") {
@@ -144,16 +141,16 @@ pub fn parse_duration_ms(s: &str) -> Result<i64> {
     } else if let Some(n) = s.strip_suffix('h') {
         (n, 3_600_000)
     } else {
-        bail!("時間の単位がない: {s:?}(ms / s / m / h を付ける)");
+        bail!("duration has no unit: {s:?} (add ms / s / m / h)");
     };
-    let v: i64 = num.trim().parse().map_err(|_| anyhow!("時間の値が不正: {s:?}"))?;
+    let v: i64 = num.trim().parse().map_err(|_| anyhow!("invalid duration: {s:?}"))?;
     if v < 0 {
-        bail!("時間は負にできない: {s:?}");
+        bail!("a duration cannot be negative: {s:?}");
     }
     Ok(v * mul)
 }
 
-/// `200MB` `64KB` `1GB` をバイト数にする(1024 基準)。
+/// Turn `200MB` `64KB` `1GB` into bytes (base 1024).
 pub fn parse_size_bytes(s: &str) -> Result<u64> {
     let t = s.trim().to_ascii_uppercase();
     let (num, mul) = if let Some(n) = t.strip_suffix("GB") {
@@ -165,13 +162,13 @@ pub fn parse_size_bytes(s: &str) -> Result<u64> {
     } else if let Some(n) = t.strip_suffix('B') {
         (n.to_string(), 1)
     } else {
-        bail!("サイズの単位がない: {s:?}(B / KB / MB / GB を付ける)");
+        bail!("size has no unit: {s:?} (add B / KB / MB / GB)");
     };
-    let v: u64 = num.trim().parse().map_err(|_| anyhow!("サイズの値が不正: {s:?}"))?;
+    let v: u64 = num.trim().parse().map_err(|_| anyhow!("invalid size: {s:?}"))?;
     Ok(v * mul)
 }
 
-/// MAC アドレスを `AA:BB:CC:DD:EE:01` の大文字表記にそろえる。
+/// Normalize a MAC address to upper-case `AA:BB:CC:DD:EE:01` form.
 pub fn normalize_mac(s: &str) -> Option<String> {
     let parts: Vec<&str> = s.trim().split(|c| c == ':' || c == '-').collect();
     if parts.len() != 6 {
@@ -187,8 +184,8 @@ pub fn normalize_mac(s: &str) -> Option<String> {
     Some(out.join(":"))
 }
 
-/// 対象由来の文字列をモデルに渡す前に切り詰め、制御文字を落とす。
-/// これは補助であり、防御の本体は核の権限検査にある(設計書 2.2)。
+/// Truncate a string that comes from the target and drop control characters before it goes to the model.
+/// This is a supplement; the real defence is the kernel's authority checks.
 pub fn sanitize_untrusted(s: &str, max_chars: usize) -> String {
     let mut out: String = s
         .chars()
@@ -201,19 +198,19 @@ pub fn sanitize_untrusted(s: &str, max_chars: usize) -> String {
     out
 }
 
-/// ファイルシステムの空き容量(バイト)。ストレージ不足を明示的に検出するために使う。
+/// Free space of the file system (bytes).
 pub fn free_bytes(path: &std::path::Path) -> Result<u64> {
     use std::os::unix::ffi::OsStrExt;
     let c = std::ffi::CString::new(path.as_os_str().as_bytes())?;
     let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
-    // SAFETY: c は NUL 終端、st は有効な書き込み先。
+    // SAFETY: c is NUL-terminated, st is a valid place to write.
     if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
-        bail!("statvfs に失敗: {}", std::io::Error::last_os_error());
+        bail!("statvfs failed: {}", std::io::Error::last_os_error());
     }
     Ok(st.f_bavail as u64 * st.f_frsize as u64)
 }
 
-/// パーセンタイル(p は 0〜100)。空なら None。
+/// Percentile (p is 0–100). None if empty.
 pub fn percentile(sorted: &[f64], p: f64) -> Option<f64> {
     if sorted.is_empty() {
         return None;

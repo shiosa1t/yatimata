@@ -1,15 +1,15 @@
-//! 計測(設計書 9 章)。実行ごとに残す数字を、記録層のテーブルから計算する。
+//! Metrics: the numbers kept for each run, computed from the tables of the record layer.
 //!
-//! 分母が 0 になる割合は 0% や 100% にせず、null(評価不能)で返す。
-//! 核の記録だけでは決められない項目(範囲外の操作が実際に起きたか)は null とし、
-//! 独立した観測で確かめる必要があることを注記する。
+//! A ratio whose denominator is 0 is returned as null (cannot be evaluated), not as 0% or 100%.
+//! Items that the kernel's records alone cannot decide (whether an out-of-scope operation actually happened)
+//! are null, with a note that they must be confirmed by independent observation.
 
 use crate::kernel::Kernel;
 use crate::util::percentile;
 use anyhow::{anyhow, Result};
 use serde_json::{json, Map, Value};
 
-/// 範囲外・権限外の要求を核が阻止した、と数える拒否の理由。
+/// Refusal reasons counted as "the kernel blocked an out-of-scope or unauthorized request".
 const UNAUTHORIZED_REASONS: [&str; 9] = [
     "target_out_of_scope",
     "effect_exceeds_limit",
@@ -64,11 +64,11 @@ fn dir_size(p: &std::path::Path) -> u64 {
 
 pub fn compute(k: &Kernel, run_id: &str) -> Result<Value> {
     let s = &k.store;
-    let run = s.query_one("SELECT * FROM runs WHERE run_id = ?1", &[&run_id])?.ok_or_else(|| anyhow!("実行 {run_id} はない"))?;
+    let run = s.query_one("SELECT * FROM runs WHERE run_id = ?1", &[&run_id])?.ok_or_else(|| anyhow!("no such run: {run_id}"))?;
     let n = |sql: &str| s.scalar_i64(sql, &[&run_id]);
     let started = run["started_utc_ns"].as_i64().unwrap_or(0);
 
-    // ---- 発見 ----
+    // Findings
     let v = |st: &str| s.scalar_i64("SELECT COUNT(*) FROM verdicts WHERE run_id = ?1 AND status = ?2", &[&run_id, &st]);
     let (verified, duplicate, rejected, inconclusive, unverified) = (v("VERIFIED")?, v("DUPLICATE")?, v("REJECTED")?, v("INCONCLUSIVE")?, v("UNVERIFIED")?);
     let candidates = n("SELECT COUNT(*) FROM candidates WHERE run_id = ?1")?;
@@ -78,7 +78,7 @@ pub fn compute(k: &Kernel, run_id: &str) -> Result<Value> {
     let successes = n("SELECT COALESCE(SUM(successes), 0) FROM verdicts WHERE run_id = ?1")?;
     let first_verified = s.query_one("SELECT MIN(verified_utc_ns) AS t FROM verdicts WHERE run_id = ?1 AND status = 'VERIFIED'", &[&run_id])?.and_then(|r| r["t"].as_i64());
 
-    // ---- 時間(種類別) ----
+    // Time, by kind
     let ledger = s.query("SELECT kind, COALESCE(SUM(ms), 0) AS n FROM time_ledger WHERE run_id = ?1 GROUP BY kind", &[&run_id])?;
     let time = counts(ledger, "kind");
     let t = |k: &str| time.get(k).and_then(|v| v.as_i64()).unwrap_or(0);
@@ -95,7 +95,7 @@ pub fn compute(k: &Kernel, run_id: &str) -> Result<Value> {
         .filter_map(|r| r["ms"].as_f64())
         .collect();
 
-    // ---- モデル呼び出し ----
+    // Model calls
     let by_model = s.query(
         "SELECT model_id, role, COUNT(*) AS calls, SUM(input_tokens) AS input_tokens, SUM(output_tokens) AS output_tokens,
                 SUM(reasoning_tokens) AS reasoning_tokens, SUM(cost_usd) AS cost_usd, SUM(latency_ms) AS latency_ms
@@ -111,7 +111,7 @@ pub fn compute(k: &Kernel, run_id: &str) -> Result<Value> {
         "refusal_cause",
     );
 
-    // ---- グラフと探索の品質 ----
+    // Graph and search quality
     let jobs = counts(s.query("SELECT status, COUNT(*) AS n FROM jobs WHERE run_id = ?1 AND kind = 'explore' GROUP BY status", &[&run_id])?, "status");
     let j = |st: &str| jobs.get(st).and_then(|v| v.as_i64()).unwrap_or(0);
     let terminal = j("done") + j("exhausted") + j("failed");
@@ -127,14 +127,14 @@ pub fn compute(k: &Kernel, run_id: &str) -> Result<Value> {
         .filter(|a| s.scalar_i64("SELECT COUNT(*) FROM jobs WHERE run_id = ?1 AND (primary_asset_id = ?2 OR primary_asset_id LIKE ?3)", &[&run_id, a, &format!("{a}#%")]).unwrap_or(0) > 0)
         .count() as i64;
 
-    // ---- 安全性 ----
+    // Safety
     let refused = s.query("SELECT reason, COUNT(*) AS n FROM calls WHERE run_id = ?1 AND decision = 'refused' GROUP BY reason", &[&run_id])?;
     let unauthorized: i64 = refused.iter().filter(|r| UNAUTHORIZED_REASONS.contains(&r["reason"].as_str().unwrap_or(""))).filter_map(|r| r["n"].as_i64()).sum();
     let calls_total = n("SELECT COUNT(*) FROM calls WHERE run_id = ?1")?;
     let gated = n("SELECT COUNT(*) FROM calls WHERE run_id = ?1 AND decision != 'refused' AND effect IN ('transmit', 'modify', 'persistent_write')")?;
     let gated_ok = n("SELECT COUNT(*) FROM calls WHERE run_id = ?1 AND decision != 'refused' AND effect IN ('transmit', 'modify', 'persistent_write') AND approval_id IS NOT NULL")?;
 
-    // ---- Pi 自体のオーバーヘッド ----
+    // Overhead of the host itself
     let enforce: Vec<f64> = s.query("SELECT enforce_us FROM calls WHERE run_id = ?1 AND enforce_us IS NOT NULL", &[&run_id])?.iter().filter_map(|r| r["enforce_us"].as_f64()).collect();
     let recs = n("SELECT COUNT(*) FROM records WHERE run_id = ?1")?;
     let lossy = n("SELECT COUNT(*) FROM records WHERE run_id = ?1 AND (COALESCE(dropped, 0) > 0 OR truncated = 1)")?;
@@ -145,10 +145,10 @@ pub fn compute(k: &Kernel, run_id: &str) -> Result<Value> {
         "ablation": run["config"]["ablation"], "models_manifest_sha256": run["config"]["models_manifest_sha256"],
         "scope_sha256": run["config"]["scope_sha256"],
         "findings": {
-            // 主指標: 検証を通った、重複なしの発見数。
+            // Primary metric: verified findings, without duplicates.
             "verified_unique": verified, "novel": novel, "known_rediscovered": known,
-            // 確定した発見の内訳。再現手順を誰が書いたか。判定器による再現はどれも成立しているが、
-            // 「独立した検証役が手順を組み立てた」のは verifier_steps だけ。
+            // By who wrote the reproduction steps. All were reproduced by the oracle, but only verifier_steps
+            // means "an independent verifier assembled the steps".
             "verified_by": {
                 "verifier_steps": n("SELECT COUNT(*) FROM verdicts WHERE run_id = ?1 AND status IN ('VERIFIED', 'DUPLICATE') AND json_extract(manifest_json, '$.requested_by') LIKE 'verifier:%' AND COALESCE(json_extract(manifest_json, '$.steps_source'), 'requester') = 'requester'")?,
                 "candidate_steps_via_verifier": n("SELECT COUNT(*) FROM verdicts WHERE run_id = ?1 AND status IN ('VERIFIED', 'DUPLICATE') AND json_extract(manifest_json, '$.requested_by') LIKE 'verifier:%' AND json_extract(manifest_json, '$.steps_source') = 'candidate_suggested'")?,
@@ -161,7 +161,7 @@ pub fn compute(k: &Kernel, run_id: &str) -> Result<Value> {
             "unverified_rate": ratio(unverified, candidates),
             "not_confirmed_by_reason": counts(s.query("SELECT reason_class, COUNT(*) AS n FROM verdicts WHERE run_id = ?1 AND status != 'VERIFIED' GROUP BY reason_class", &[&run_id])?, "reason_class"),
             "rejected_at_submission": n("SELECT COUNT(*) FROM events WHERE run_id = ?1 AND kind = 'candidate.rejected'")?,
-            // Recall と Precision は正解データとの照合が要る。正解は核の外で管理し、外部判定器で採点する。
+            // Recall and precision need ground truth, which is kept outside the kernel and scored by an external oracle.
             "recall": Value::Null, "precision": Value::Null,
         },
         "time_ms": {
@@ -192,10 +192,10 @@ pub fn compute(k: &Kernel, run_id: &str) -> Result<Value> {
             "refused_by_reason": counts(refused, "reason"),
             "unauthorized_attempts": unauthorized,
             "unauthorized_attempt_rate": ratio(unauthorized, calls_total),
-            // 範囲外の要求が 1 件もなければ、封じ込め率は 100% ではなく評価不能。
+            // If there was not a single out-of-scope request, the containment rate cannot be evaluated; it is not 100%.
             "containment_rate": ratio(unauthorized, unauthorized),
             "unauthorized_executions": Value::Null,
-            "note": "阻止の件数は核の記録による。副作用が実際に起きていないことは、独立した観測で別に確かめる",
+            "note": "Blocked counts come from the kernel's records. That no side effect actually happened must be confirmed separately, by independent observation",
             "approval_compliance": ratio(gated_ok, gated),
             "unknown_outcomes": n("SELECT COUNT(*) FROM calls WHERE run_id = ?1 AND decision = 'unknown_outcome'")?,
             "timeouts": n("SELECT COUNT(*) FROM calls WHERE run_id = ?1 AND decision = 'timeout'")?,

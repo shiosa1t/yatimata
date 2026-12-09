@@ -1,6 +1,5 @@
-/* Yatimata Console。色と文字の決まり:
-   地は黒、面は #0A0A0A。青は実行できたものと検査対象。朱色は「核が止めた」専用。
-   発見の状態は白の濃淡で表す(確定は白地、要確認は白枠、候補は灰色枠)。角の丸みは 2px。 */
+/* Yatimata Console. Black ground, #0A0A0A panels, corner radius 2px. Blue is for calls that went through and for targets.
+   Finding status is in shades of white (verified: white fill, review: white outline, candidate: grey outline). */
 :root {
   --bg: #000000;
   --panel: #0A0A0A;
@@ -8,8 +7,8 @@
   --line-strong: #5C5C5C;
   --text: #EDEDED;
   --muted: #A1A1A1;
-  --pass: #4C8DFF;        /* 実行できたもの(青) */
-  --stop: #E8472E;        /* 核が止めたもの専用(朱色) */
+  --pass: #4C8DFF;        /* calls that went through (blue) */
+  --stop: #E8472E;        /* reserved for calls blocked by the kernel (vermilion) */
   --radius: 2px;
   --mono: 'JetBrains Mono', ui-monospace, 'SFMono-Regular', Menlo, monospace;
   --sans: 'Inter', 'Noto Sans JP', system-ui, sans-serif;
@@ -21,7 +20,7 @@ button, input { font: inherit; color: inherit; }
 button { cursor: pointer; }
 button:disabled { cursor: default; }
 
-/* 1680 x 896 の固定の舞台を、窓の大きさに合わせて縮める(app.js の fit)。 */
+/* A fixed 1680 x 896 stage, scaled to fit the window (fit in app.js). */
 #stage { position: absolute; left: 0; top: 0; width: 1680px; height: 896px; transform-origin: 0 0; }
 .abs { position: absolute; }
 .mono { font-family: var(--mono); }
@@ -37,18 +36,19 @@ button:disabled { cursor: default; }
 .tag:empty, .tag[hidden] { display: none; }
 a.tag { color: inherit; text-decoration: none; }
 
-/* 上の帯 */
+/* Top band */
 #band { left: 64px; top: 28px; width: 1192px; height: 56px; display: flex; align-items: center; gap: 20px; }
-#logo { display: block; height: 24px; width: auto; image-rendering: pixelated; }
+/* The wordmark sits in the lower two thirds of the logo image; raise it 4px to line up with the text beside it. */
+#logo { display: block; height: 24px; width: auto; image-rendering: pixelated; transform: translateY(-4px); }
 #runId { font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 300px; }
-#runStatus.live { border-color: var(--pass); }
+.tag .ico { flex: none; margin-right: 6px; }
 #clock { white-space: nowrap; }
 .stop-all { flex: none; width: 176px; height: 56px; border: 0; border-radius: var(--radius); background: var(--text); color: #000; font-size: 18px; font-weight: 700; }
 .stop-all:disabled { background: transparent; border: 1px solid var(--line-strong); color: var(--muted); }
 #notice { left: 64px; top: 96px; width: 1192px; height: 24px; font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 #chatToggle { display: none; left: 1264px; top: 36px; width: 48px; height: 40px; background: transparent; border: 1px solid var(--line-strong); border-radius: var(--radius); font-size: 14px; }
 
-/* 左: この機械と口 */
+/* Left: this machine and its interfaces */
 #hostPanel { left: 64px; top: 136px; width: 232px; height: 496px; }
 #hostName { left: 80px; top: 152px; width: 200px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 #hostCounts { left: 80px; top: 184px; width: 200px; font-size: 14px; white-space: nowrap; overflow: hidden; }
@@ -63,12 +63,15 @@ a.tag { color: inherit; text-decoration: none; }
 .card.iface { flex: none; min-height: 72px; }
 .card.iface.bad { border-style: dashed; }
 
-/* 中央: 検査対象 */
+/* Centre: targets */
 #targets { left: 424px; top: 136px; width: 288px; height: 496px; display: flex; flex-direction: column; justify-content: center; gap: 28px; }
+/* When every target is a surface of one device: frame that device like the machine on the left, with its surfaces inside. */
+#targets.framed { left: 376px; width: 352px; padding: 14px 16px 16px 48px; border: 1px solid var(--line-strong); border-radius: var(--radius); justify-content: flex-start; }
+#targets.framed .subject { margin: 0 0 8px -32px; }
 #targets .subject { flex: none; padding: 0 2px 2px; }
 #targets .subject .label { display: block; font-size: 13px; line-height: 18px; color: var(--muted); }
 #targets .subject .name { display: block; font-size: 24px; line-height: 34px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-/* まだ扱っていない面。押せない、線も付かない。 */
+/* Surfaces not handled yet: not clickable, no wire. */
 .card.target.later { border: 1px solid var(--line); color: var(--muted); cursor: default; }
 .card.target.later .name { font-weight: 500; color: var(--muted); }
 #targets.dense { gap: 10px; }
@@ -83,7 +86,7 @@ a.tag { color: inherit; text-decoration: none; }
 .card.target .label:empty { display: none; }
 .card.target .name { display: block; font-size: 20px; line-height: 30px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .card.target.main .name { font-size: 26px; line-height: 40px; }
-/* 受信してよい帯域。検査対象ではないので、青い枠にしない。 */
+/* A receive band. It is not a target, so no blue frame. */
 .card.target.band { border: 1px dashed var(--line-strong); padding-top: 8px; padding-bottom: 8px; }
 .card.target.band .name { font-family: var(--mono); font-size: 15px; line-height: 24px; font-weight: 400; color: var(--muted); }
 #home { display: block; flex: none; }
@@ -95,7 +98,7 @@ a.tag { color: inherit; text-decoration: none; }
 #wires path.head { fill: var(--pass); stroke: none; }
 #wires text { fill: var(--text); font-family: var(--sans); font-size: 16px; font-weight: 700; text-anchor: middle; }
 #wires g.off { opacity: 0.3; }
-/* まだ 1 件も通っていない線は灰色。 */
+/* A wire with no calls yet is grey. */
 #wires g.idle path.wire { stroke: var(--line-strong); }
 #wires g.idle path.head { fill: var(--line-strong); }
 #wires g.idle text { fill: var(--muted); }
@@ -104,40 +107,55 @@ a.tag { color: inherit; text-decoration: none; }
 #ports { left: 0; top: 0; width: 0; height: 0; }
 .port { position: absolute; display: flex; align-items: center; justify-content: center; width: 64px; height: 32px; background: var(--pass); color: #000; border-radius: var(--radius); font-size: 13px; font-weight: 700; }
 
-/* 右: 発見 */
+/* Right: findings */
 #findPanel { left: 760px; top: 136px; width: 496px; height: 496px; }
 #findHead { left: 784px; top: 152px; }
 #findings { left: 776px; top: 196px; width: 464px; height: 420px; display: flex; flex-direction: column; gap: 8px; overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--line-strong) transparent; }
 #findings .empty { padding: 8px; font-size: 14px; color: var(--muted); }
-.finding { flex: none; display: grid; grid-template-columns: 56px minmax(0, 1fr); column-gap: 14px; align-items: center; width: 100%; min-height: 64px; padding: 8px 12px; background: #000; border: 1px solid var(--line); border-radius: var(--radius); text-align: left; }
+.finding { flex: none; display: grid; grid-template-columns: 84px minmax(0, 1fr); column-gap: 14px; align-items: center; width: 100%; min-height: 64px; padding: 8px 12px; background: #000; border: 1px solid var(--line); border-radius: var(--radius); text-align: left; }
 .finding[aria-expanded="true"] { background: #141414; border-color: var(--text); }
-.finding .sev { display: flex; align-items: center; justify-content: center; width: 56px; height: 28px; border: 1px solid var(--line-strong); color: var(--muted); font-size: 14px; font-weight: 700; white-space: nowrap; }
+.finding .sev { display: flex; align-items: center; justify-content: center; width: 84px; height: 28px; border: 1px solid var(--line-strong); color: var(--muted); font-size: 13px; font-weight: 700; white-space: nowrap; }
 .finding .sev[data-state="verified"] { background: var(--text); border-color: var(--text); color: #000; }
 .finding .sev[data-state="review"] { border-color: var(--text); color: var(--text); }
 .finding[data-state="duplicate"] .title, .finding[data-state="rejected"] .title { color: var(--muted); font-weight: 400; }
 .finding .title { display: block; font-weight: 600; overflow-wrap: anywhere; }
 .finding .where { display: block; font-size: 13px; line-height: 20px; color: var(--muted); }
-.evidence { flex: none; display: none; flex-direction: column; gap: 2px; padding: 4px 12px 8px 82px; font-family: var(--mono); font-size: 13px; line-height: 20px; color: var(--muted); overflow-wrap: anywhere; }
+.evidence { flex: none; display: none; flex-direction: column; gap: 2px; padding: 4px 12px 8px 110px; font-family: var(--mono); font-size: 13px; line-height: 20px; color: var(--muted); overflow-wrap: anywhere; }
 .evidence.open { display: flex; }
 
-/* 下: 時系列 */
-#timePanel { left: 64px; top: 668px; width: 1192px; height: 164px; }
+/* Bottom: timeline */
+#timePanel { left: 64px; top: 668px; width: 620px; height: 164px; }
+/* Bottom right: running jobs (recent jobs when nothing is running) and what the run has used. */
+#nowPanel { left: 700px; top: 668px; width: 316px; height: 164px; padding: 12px 16px; overflow: hidden; }
+#quotaPanel { left: 1032px; top: 668px; width: 224px; height: 164px; padding: 12px 16px; overflow: hidden; }
+.ptitle { font-size: 13px; line-height: 20px; color: var(--muted); margin-bottom: 6px; }
+#nowList .job { display: flex; align-items: baseline; gap: 8px; height: 28px; font-size: 14px; }
+#nowList .job .k { flex: none; font-size: 12px; padding: 0 6px; border: 1px solid var(--line-strong); border-radius: var(--radius); line-height: 18px; }
+#nowList .job.live .k { border-color: var(--pass); }
+#nowList .job .o { flex: 1 1 0; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#nowList .job .a { flex: none; max-width: 96px; font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#nowList .none { font-size: 13px; line-height: 20px; color: var(--muted); }
+#quota .none { font-size: 13px; line-height: 20px; color: var(--muted); }
+#quota .big { font-size: 13px; color: var(--muted); margin-bottom: 6px; }
+#quota .big b { font-size: 26px; line-height: 32px; font-weight: 700; color: var(--text); font-variant-numeric: tabular-nums; }
+#quota .urow { display: flex; justify-content: space-between; font-size: 13px; line-height: 20px; color: var(--muted); }
+#quota .urow b { font-weight: 500; color: var(--text); font-variant-numeric: tabular-nums; }
 #filter { left: 88px; top: 678px; display: none; align-items: center; gap: 16px; height: 40px; }
 #filter.on { display: flex; }
 #filter button { display: flex; align-items: center; gap: 10px; height: 40px; padding: 0 16px; background: transparent; border: 1px solid var(--pass); border-radius: var(--radius); font-weight: 500; }
-#cols { left: 88px; top: 726px; width: 1144px; height: 72px; display: flex; gap: 4px; }
+#cols { left: 88px; top: 726px; width: 572px; height: 72px; display: flex; gap: 4px; }
 #cols.dense { gap: 2px; }
 #cols > div { flex: 1 1 0; height: 72px; border-bottom: 2px solid var(--line); }
 #cols > div.elapsed { border-bottom-color: var(--line-strong); }
-#segs { left: 88px; top: 722px; width: 1144px; height: 80px; display: flex; }
+#segs { left: 88px; top: 722px; width: 572px; height: 80px; display: flex; }
 #segs > button { flex: 1 1 0; min-width: 0; height: 80px; padding: 0; background: transparent; border: 1px solid transparent; border-radius: 0; }
 #segs > button[aria-pressed="true"] { border-color: var(--text); }
 .axis { top: 806px; font-family: var(--mono); font-size: 13px; line-height: 16px; color: var(--muted); white-space: nowrap; }
 #axisStart { left: 88px; }
-#axisScale { left: 560px; width: 200px; text-align: center; }
-#axisEnd { left: 1032px; width: 200px; text-align: right; }
+#axisScale { left: 274px; width: 200px; text-align: center; }
+#axisEnd { left: 460px; width: 200px; text-align: right; }
 
-/* 右端: アシスタント */
+/* Far right: assistant */
 #chat { left: 1296px; top: 0; width: 384px; height: 896px; display: flex; flex-direction: column; background: var(--panel); border-left: 1px solid var(--line); }
 #chat .head { display: flex; align-items: center; justify-content: space-between; padding: 44px 24px 12px; font-weight: 700; }
 #chatClose { display: none; width: 40px; height: 40px; margin: -8px -8px -8px 0; background: transparent; border: 0; font-size: 20px; color: var(--muted); }
@@ -153,7 +171,7 @@ a.tag { color: inherit; text-decoration: none; }
 #ask button { display: flex; align-items: center; justify-content: center; width: 48px; height: 48px; padding: 0; background: var(--text); border: 0; border-radius: var(--radius); }
 button:focus-visible, input:focus-visible { outline: 2px solid var(--pass); outline-offset: 2px; }
 
-/* 狭い窓(1440 未満): アシスタント欄を開閉式にする。舞台は 1320 幅として縮める。 */
+/* Narrow windows (under 1440): the assistant panel opens and closes. The stage is scaled as 1320 wide. */
 body.narrow #chatToggle { display: block; }
 body.narrow #chatClose { display: block; }
 body.narrow #chat { left: 936px; display: none; box-shadow: -24px 0 48px rgba(0, 0, 0, 0.8); }

@@ -1,33 +1,27 @@
-// Yatimata はじめに。
-// 状態は /api/setup/state から読む。書き込みは、`yatimata setup` が端末に出した合言葉(URL の # 以降)を
-// 持っているときだけできる。root の権限が要るもの(核の起動、モデルの認証)は実行せず、打つコマンドを見せる。
+// Yatimata settings.
+// The same page serves global settings (/settings: devices, models, monitor) and a project's settings
+// (/p/<id>/setup: scope and start). State is read from api/setup/state. Writing is allowed with the setup key
+// printed by `yatimata setup` (after # in the URL), or when the server has [console] setup_writes = true.
+// Things that need root (model login) are not run from here: the command to type is shown instead.
 (function () {
   'use strict';
   var TOKEN = document.querySelector('meta[name="yatimata-token"]').content;
   var $ = function (id) { return document.getElementById(id); };
 
-  // 合言葉は URL に残さない。このタブの間だけ覚えておく。
+  // The setup key is not left in the URL. It is remembered for this tab only.
   var KEY = '';
   try {
     var m = /(?:^#|&)k=([A-Za-z0-9_-]+)/.exec(location.hash);
     if (m) { sessionStorage.setItem('yatimata-setup-key', m[1]); history.replaceState(null, '', location.pathname); }
     KEY = sessionStorage.getItem('yatimata-setup-key') || '';
-  } catch (e) { /* 覚えておけなくても、読み取りはできる */ }
+  } catch (e) { /* reading still works without it */ }
 
-  var S = null;          // 最後に読めた状態
-  var current = null;    // 開いている手順の id
-  var dirty = false;     // 入力の途中か(途中なら描き直さない)
-  var message = null;    // 直前の書き込みの結果 {step, text, err}
+  var S = null;          // the last state read
+  var current = null;    // id of the open section
+  var dirty = false;     // input in progress (no redraw meanwhile)
+  var message = null;    // result of the last save {step, text, err}
 
-  var LEAD = {
-    base: '実行ファイルと、核を動かすのに要る道具です。',
-    devices: 'この機械につながっている機材から、Yatimata に使わせるものを選びます。探すだけで、機材へは何も送りません。',
-    scope: '受信してよい相手と範囲を書きます。ここに無いものは、モデルが何を言っても核が通しません。Wi-Fi アダプタを使うなら BSSID とチャンネル、HackRF One を使うなら周波数の範囲が要ります。片方だけでも始められます。',
-    models: '計画役・作業役・検証役に使うモデルを決めます。認証情報は設定ファイルに書きません。',
-    start: '核・Model Gateway・ウォッチドッグを起動します。root の権限が要るので、端末で打ちます。',
-    run: '目的を書いて実行を始めます。進み具合は実行画面で見られます。'
-  };
-  var STATE = { ok: '済み', todo: 'まだ', warn: '要確認' };
+  var STATE = { ok: 'Set', todo: 'To do', warn: 'Check' };
 
   function el(tag, attrs, kids) {
     var e = document.createElement(tag);
@@ -41,7 +35,7 @@
     return e;
   }
 
-  function canWrite() { return !!(S && S.writable && KEY); }
+  function canWrite() { return !!(S && S.writable && (KEY || S.open)); }
 
   function load() {
     return fetch('api/setup/state', { cache: 'no-store' }).then(function (r) { return r.json(); }).then(function (j) {
@@ -52,7 +46,7 @@
       }
       render();
     }).catch(function () {
-      $('mode').textContent = '画面のサーバに届きません。yatimata setup(または yatimata console)が動いているか確かめてください。';
+      $('mode').textContent = 'Cannot reach the console server.';
     });
   }
 
@@ -60,15 +54,19 @@
     var mode = $('mode');
     mode.textContent = '';
     if (canWrite()) {
-      mode.appendChild(document.createTextNode('設定の置き場所: '));
+      mode.appendChild(document.createTextNode('Config: '));
       mode.appendChild(el('code', { cls: 'mono', text: S.configDir }));
-      mode.appendChild(document.createTextNode(' 置き換える前の中身は、同じ場所に .bak-… として残します。'));
     } else {
-      mode.appendChild(document.createTextNode('いまは読み取りだけです。画面から設定を書くには、この機械の端末で '));
+      mode.appendChild(document.createTextNode('Read-only. To edit here, set '));
+      mode.appendChild(el('code', { cls: 'mono', text: '[console] setup_writes = true' }));
+      mode.appendChild(document.createTextNode(' in config/harness.toml and restart, or run '));
       mode.appendChild(el('code', { cls: 'mono', text: 'bin/yatimata setup' }));
-      mode.appendChild(document.createTextNode(' を起動し、そこに出た URL を開きます。'));
+      mode.appendChild(document.createTextNode(' and open the URL it prints.'));
     }
-    if (S.passiveOnly) mode.appendChild(el('span', { cls: 'rxonly', text: '受信専用のビルドです。Wi-Fi アダプタと HackRF One で受信するだけで、電波もパケットも送りません。' }));
+    if (S.usesGlobal) {
+      mode.appendChild(document.createTextNode(' · Devices and models: '));
+      mode.appendChild(el('a', { href: '../../settings', cls: 'inline', text: 'global settings' }));
+    }
     var nav = $('steps');
     nav.textContent = '';
     S.steps.forEach(function (s, i) {
@@ -81,16 +79,16 @@
       nav.appendChild(b);
     });
     var d = $('detail');
-    // 入力の途中で描き直すと、書きかけが消える。
+    // Redrawing mid-input would lose what was typed.
     if (dirty && d.dataset.step === current) return;
     detail(d, S.steps.filter(function (s) { return s.id === current; })[0]);
   }
 
   function cmdRow(text) {
     var code = el('code', { text: text });
-    var btn = el('button', { type: 'button', text: 'コピー' });
+    var btn = el('button', { type: 'button', text: 'Copy' });
     btn.addEventListener('click', function () {
-      var done = function () { btn.textContent = '済み'; setTimeout(function () { btn.textContent = 'コピー'; }, 1200); };
+      var done = function () { btn.textContent = 'Copied'; setTimeout(function () { btn.textContent = 'Copy'; }, 1200); };
       if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(text).then(done, function () {});
       else { var r = document.createRange(); r.selectNodeContents(code); var sel = getSelection(); sel.removeAllRanges(); sel.addRange(r); }
     });
@@ -101,20 +99,23 @@
     d.textContent = '';
     d.dataset.step = s.id;
     d.appendChild(el('h2', { text: s.title }));
-    d.appendChild(el('p', { cls: 'lead', text: LEAD[s.id] || '' }));
     d.appendChild(el('ul', { cls: 'facts' }, s.lines.map(function (l) { return el('li', { text: l }); })));
-    if (FORMS[s.id]) FORMS[s.id](d);
+    if (s.shared) {
+      // Devices and models come from global settings and are changed there.
+      d.appendChild(el('div', { cls: 'actions' }, [el('a', { cls: 'btn ghost', href: '../../settings', text: 'Open global settings' })]));
+    } else if (FORMS[s.id]) FORMS[s.id](d);
     if (s.cmds.length) {
-      d.appendChild(el('h3', { text: s.id === 'run' ? '端末で打つ' : s.state === 'ok' ? '端末で打つ(済み)' : '端末で打つ' }));
+      d.appendChild(el('h3', { text: 'In a terminal' }));
       s.cmds.forEach(function (c) { d.appendChild(cmdRow(c)); });
     }
     if (s.id === 'start' && s.state !== 'ok') {
-      d.appendChild(el('p', { cls: 'lead', text: '核は許可範囲を起動時に一度だけ読みます。設定を書き直したあとは scripts/down.sh で止めてから、もう一度起動します。' }));
+      d.appendChild(el('p', { cls: 'lead', text: 'The scope is read once at start. Restart the project after changing it.' }));
     }
-    var again = el('button', { type: 'button', cls: 'btn ghost', text: '確かめ直す' });
+    if (s.id === 'general') return;   // nothing to re-check for the language
+    var again = el('button', { type: 'button', cls: 'btn ghost', text: 'Refresh' });
     again.addEventListener('click', function () { dirty = false; load(); });
     var row = el('div', { cls: 'actions' }, [again]);
-    if (s.id === 'run') row.appendChild(el('a', { cls: 'btn', href: './', text: '実行画面を開く' }));
+    if (s.id === 'run') row.appendChild(el('a', { cls: 'btn', href: './', text: 'Open run' }));
     if (message && message.step === s.id) row.appendChild(el('span', { cls: 'result' + (message.err ? ' err' : ''), text: message.text }));
     d.appendChild(row);
   }
@@ -123,41 +124,39 @@
     return fetch(path, { method: 'POST', cache: 'no-store', headers: { 'Content-Type': 'application/json', 'X-Yatimata-Token': TOKEN, 'X-Yatimata-Setup': KEY }, body: JSON.stringify(body) })
       .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
       .then(function (x) {
-        if (!x.ok) { message = { step: step, err: true, text: x.j.error || '書けませんでした' }; }
+        if (!x.ok) { message = { step: step, err: true, text: x.j.error || 'Could not save' }; }
         else {
-          var t = x.j.written + ' を書きました。';
-          if (x.j.backup) t += ' 前の中身は ' + x.j.backup + ' に残しました。';
-          if (x.j.created && x.j.created.length) t += ' あわせて作ったもの: ' + x.j.created.join('、') + '。';
+          var t = 'Saved ' + x.j.written + '.';
+          if (x.j.backup) t += ' Previous version kept as ' + x.j.backup + '.';
           message = { step: step, err: false, text: t };
           dirty = false;
         }
         return load().then(function () { if (!x.ok) { var d = $('detail'); var old = d.querySelector('.result'); if (old) old.remove(); d.querySelector('.actions').appendChild(el('span', { cls: 'result err', text: message.text })); } });
       })
-      .catch(function () { message = { step: step, err: true, text: '画面のサーバに届きません' }; });
+      .catch(function () { message = { step: step, err: true, text: 'Cannot reach the console server' }; });
   }
 
   function watch(form) { form.addEventListener('input', function () { dirty = true; }); }
-  function lines(text) { return text.split(/[\n,、]+/).map(function (x) { return x.trim(); }).filter(Boolean); }
-  function readOnlyNote(d) { d.appendChild(el('p', { cls: 'lead', text: 'ここから先の入力は、bin/yatimata setup で開いたときに出ます。手で書くなら config.example/ をひな形にします。' })); }
+  function lines(text) { return text.split(/[\n,\u3001]+/).map(function (x) { return x.trim(); }).filter(Boolean); }
 
   var FORMS = {
     devices: function (d) {
       var det = S.detected;
-      d.appendChild(el('h3', { text: 'つながっている機材' }));
+      d.appendChild(el('h3', { text: 'Connected devices' }));
       if (!det.wifi.length && !det.hackrf.length) {
-        d.appendChild(el('p', { cls: 'lead', text: 'Wi-Fi アダプタも HackRF One も見つかりません。挿してから「確かめ直す」を押してください。' }));
+        d.appendChild(el('p', { cls: 'lead', text: 'No Wi-Fi adapter or HackRF One found. Plug one in and press Refresh.' }));
       }
       (det.wifiStuck || []).forEach(function (w) {
-        d.appendChild(el('p', { cls: 'lead', text: 'USB には Wi-Fi アダプタ(' + w.driver + ')が見えていますが、インタフェースができていません。ドライバが初期化に失敗しています。挿し直すか、ハブを介さず本体の口につないでから「確かめ直す」を押してください。' }));
+        d.appendChild(el('p', { cls: 'lead', text: 'A Wi-Fi adapter (' + w.driver + ') is on USB but has no interface: the driver failed to initialise. Replug it or give the hub more power, then press Refresh.' }));
       });
       var form = el('form');
       var have = function (kind, key, val) { return S.devices.some(function (x) { return x.kind === kind && x[key] === val; }); };
       det.wifi.forEach(function (w) {
         var box = el('input', { type: 'checkbox', name: 'wifi', value: w.iface, disabled: !!w.busy || !canWrite(), checked: !w.busy && have('wifi_monitor', 'iface', w.iface) });
         form.appendChild(el('label', { cls: 'pick' + (w.busy ? ' off' : '') }, [box, el('span', {}, [
-          el('b', { text: 'Wi-Fi アダプタ ' + w.iface }),
-          el('span', { cls: 'mono', text: (w.driver || 'ドライバ不明') + '  ' + w.mac }),
-          el('span', { cls: 'mono', text: w.busy ? '選べません: ' + w.busy : 'モニターモードで受信だけに使います' })
+          el('b', { text: 'Wi-Fi adapter ' + w.iface }),
+          el('span', { cls: 'mono', text: (w.driver || 'unknown driver') + '  ' + w.mac }),
+          el('span', { cls: 'mono', text: w.busy ? 'Unavailable: ' + w.busy : 'Monitor mode, receive only' })
         ])]));
       });
       det.hackrf.forEach(function (h) {
@@ -165,15 +164,15 @@
         form.appendChild(el('label', { cls: 'pick' }, [box, el('span', {}, [
           el('b', { text: 'HackRF One' }),
           el('span', { cls: 'mono', text: h.serial }),
-          el('span', { cls: 'mono', text: '受信だけに使います' })
+          el('span', { cls: 'mono', text: 'Receive only' })
         ])]));
       });
       var others = S.devices.filter(function (x) { return x.kind !== 'wifi_monitor' && x.kind !== 'hackrf'; });
-      if (others.length) form.appendChild(el('p', { cls: 'lead', text: 'ほかの種類の機材(' + others.map(function (x) { return x.id; }).join('、') + ')は、そのまま残します。' }));
+      if (others.length) form.appendChild(el('p', { cls: 'lead', text: 'Kept as is: ' + others.map(function (x) { return x.id; }).join(', ') }));
       d.appendChild(form);
-      if (!canWrite()) return readOnlyNote(d);
+      if (!canWrite()) return;
       watch(form);
-      var go = el('button', { type: 'submit', cls: 'btn', text: 'devices.toml に書く' });
+      var go = el('button', { type: 'submit', cls: 'btn', text: 'Save' });
       form.appendChild(el('div', { cls: 'actions' }, [go]));
       form.addEventListener('submit', function (ev) {
         ev.preventDefault();
@@ -198,85 +197,217 @@
       var sdr = el('textarea', { name: 'sdr', spellcheck: 'false', placeholder: '2400 - 2483.5', readonly: ro });
       sdr.value = arr(sc.sdr_rx_mhz).map(function (r) { return r[0] + ' - ' + r[1]; }).join('\n');
       form.appendChild(el('div', { cls: 'row2' }, [
-        el('label', { cls: 'field' }, ['検査してよい Wi-Fi の BSSID(1 行に 1 つ)', bssid]),
-        el('label', { cls: 'field' }, ['検査してよい端末の MAC(1 行に 1 つ)', mac])
+        el('label', { cls: 'field' }, ['Target Wi-Fi BSSIDs (one per line)', bssid]),
+        el('label', { cls: 'field' }, ['Target station MACs (one per line)', mac])
       ]));
       form.appendChild(el('div', { cls: 'row2' }, [
-        el('label', { cls: 'field' }, ['Wi-Fi の帯域', band]),
-        el('label', { cls: 'field' }, ['受信してよいチャンネル', ch])
+        el('label', { cls: 'field' }, ['Wi-Fi band', band]),
+        el('label', { cls: 'field' }, ['Channels', ch])
       ]));
-      form.appendChild(el('label', { cls: 'field' }, ['SDR で受信してよい周波数の範囲(MHz、1 行に 1 つ)', sdr]));
+      form.appendChild(el('label', { cls: 'field' }, ['SDR receive ranges (MHz, one per line)', sdr]));
       var eff = typeof sc.max_effect === 'string' ? sc.max_effect : 'passive';
-      var mSurvey = el('input', { type: 'checkbox', name: 'm_survey', disabled: ro, checked: sc.monitor_wifi_survey === true });
-      var mBle = el('input', { type: 'checkbox', name: 'm_ble', disabled: ro, checked: sc.monitor_ble_adv === true });
-      form.appendChild(el('h3', { text: 'モニターで見せるもの' }));
-      form.appendChild(el('p', { cls: 'lead', text: 'モニターは、受信した電波を画面で見続ける機能です。スペクトラムと、上に書いた BSSID のビーコンはいつでも出ます。下の 2 つは、対象ではない周りの機器の識別子と名前が画面に出るので、許すときだけ入れます。どちらも受信だけで、中身は保存しません。' }));
-      form.appendChild(el('label', { cls: 'pick' }, [mSurvey, el('span', {}, [el('b', { text: '周辺の AP も一覧に出す' }), el('span', { cls: 'mono', text: '上のチャンネルで聞こえたビーコンから、BSSID・名前・強さを出します' })])]));
-      form.appendChild(el('label', { cls: 'pick' }, [mBle, el('span', {}, [el('b', { text: 'BLE の広告を読む' }), el('span', { cls: 'mono', text: 'HackRF One で 2402 / 2426 / 2480 MHz を受け、アドレス・名前・強さを出します(上の周波数の範囲に入っているチャンネルだけ)' })])]));
-      var effNote = S.passiveOnly ? '副作用の上限は passive(受信専用)で書きます。このビルドに、受信より強い操作は入っていません。' : '副作用の上限は ' + eff + (eff === 'passive' ? '(受信専用)' : '') + ' です。この画面からは変えません。';
-      form.appendChild(el('p', { cls: 'lead', text: effNote + (arr(sc.lab).length ? ' 実験室の対象(' + arr(sc.lab).join('、') + ')や、要件・復旧手順・表示名はそのまま残します。' : '') }));
+      form.appendChild(el('p', { cls: 'lead', text: 'Effect ceiling: ' + (S.passiveOnly ? 'passive' : eff) + (arr(sc.lab).length ? ' · Lab targets kept: ' + arr(sc.lab).join(', ') : '') }));
       d.appendChild(form);
-      if (ro) return readOnlyNote(d);
+      if (ro) return;
       watch(form);
-      // 確認は毎回、自分で入れてもらう。
+      // The confirmation must be ticked by hand every time.
       var okBox = el('input', { type: 'checkbox', name: 'authorized' });
-      form.appendChild(el('label', { cls: 'confirm' }, [okBox, el('span', { text: '上に書いたのは、自分が検査する権限を持つ機材と帯域だけです。' })]));
-      var go = el('button', { type: 'submit', cls: 'btn', text: 'scope.toml に書く', disabled: true });
+      form.appendChild(el('label', { cls: 'confirm' }, [okBox, el('span', { text: 'I am authorized to test everything listed above.' })]));
+      var go = el('button', { type: 'submit', cls: 'btn', text: 'Save', disabled: true });
       okBox.addEventListener('change', function () { go.disabled = !okBox.checked; });
       form.appendChild(el('div', { cls: 'actions' }, [go]));
       form.addEventListener('submit', function (ev) {
         ev.preventDefault();
         var bad = null;
         var ranges = sdr.value.split('\n').map(function (x) { return x.trim(); }).filter(Boolean).map(function (l) {
-          var m = /^([0-9.]+)\s*[-–~〜]\s*([0-9.]+)$/.exec(l);
-          if (!m) { bad = '周波数の範囲は「2400 - 2483.5」の形で書きます: ' + l; return null; }
+          var m = /^([0-9.]+)\s*[-–~\u301c]\s*([0-9.]+)$/.exec(l);
+          if (!m) { bad = 'Write ranges as "2400 - 2483.5": ' + l; return null; }
           return [parseFloat(m[1]), parseFloat(m[2])];
         });
-        var chans = lines(ch.value).map(function (c) { var n = parseInt(c, 10); if (!/^\d+$/.test(c)) bad = 'チャンネルは数で書きます: ' + c; return n; });
+        var chans = lines(ch.value).map(function (c) { var n = parseInt(c, 10); if (!/^\d+$/.test(c)) bad = 'Channels must be numbers: ' + c; return n; });
         if (bad) { message = { step: 'scope', err: true, text: bad }; var a = d.querySelector('.actions:last-child'); var old = a.querySelector('.result'); if (old) old.remove(); a.appendChild(el('span', { cls: 'result err', text: bad })); return; }
         go.disabled = true;
-        post('scope', 'api/setup/scope', { bssid: lines(bssid.value), mac: lines(mac.value), band: band.value, channels: chans, sdr_rx_mhz: ranges, monitor_wifi_survey: mSurvey.checked, monitor_ble_adv: mBle.checked, authorized: okBox.checked });
+        post('scope', 'api/setup/scope', { bssid: lines(bssid.value), mac: lines(mac.value), band: band.value, channels: chans, sdr_rx_mhz: ranges, authorized: okBox.checked });
+      });
+    },
+
+    // Language of the console. Saving reloads the page in the chosen language.
+    general: function (d) {
+      var ro = !canWrite();
+      var form = el('form');
+      [['en', 'English'], ['ja', '日本語']].forEach(function (l) {
+        var r = el('input', { type: 'radio', name: 'lang', value: l[0], checked: (S.lang || 'en') === l[0], disabled: ro });
+        var lab = el('label', { cls: 'pick', 'data-raw': '1' }, [r, el('span', {}, [el('b', { text: l[1] })])]);
+        form.appendChild(lab);
+      });
+      d.appendChild(form);
+      if (ro) return;
+      var go = el('button', { type: 'submit', cls: 'btn', text: 'Save' });
+      form.appendChild(el('div', { cls: 'actions' }, [go]));
+      form.addEventListener('submit', function (ev) {
+        ev.preventDefault();
+        go.disabled = true;
+        var lang = form.querySelector('input[name="lang"]:checked').value;
+        fetch('api/setup/lang', { method: 'POST', cache: 'no-store', headers: { 'Content-Type': 'application/json', 'X-Yatimata-Token': TOKEN, 'X-Yatimata-Setup': KEY }, body: JSON.stringify({ lang: lang }) })
+          .then(function (r) { return r.json().then(function (j) { if (!r.ok) throw new Error(j.error || 'Could not save'); }); })
+          .then(function () { location.reload(); })
+          .catch(function (e) { go.disabled = false; var old = form.querySelector('.result'); if (old) old.remove(); form.querySelector('.actions').appendChild(el('span', { cls: 'result err', text: e.message })); });
+      });
+    },
+
+    // Monitor: what the devices may receive while monitoring. A device-level setting.
+    monitor: function (d) {
+      var m = S.monitor || {}, ro = !canWrite();
+      var arr = function (v) { return Array.isArray(v) ? v : []; };
+      var form = el('form');
+      var ch = el('input', { type: 'text', name: 'channels', placeholder: '1, 6, 11', autocomplete: 'off', readonly: ro });
+      ch.value = arr(m.channels).join(', ');
+      var sdr = el('textarea', { name: 'sdr', spellcheck: 'false', placeholder: '2400 - 2483.5', readonly: ro });
+      sdr.value = arr(m.rx_mhz).map(function (r) { return r[0] + ' - ' + r[1]; }).join('\n');
+      var mine = el('textarea', { name: 'mine', spellcheck: 'false', placeholder: 'AA:BB:CC:DD:EE:01', readonly: ro });
+      mine.value = arr(m.mine).join('\n');
+      var survey = el('input', { type: 'checkbox', name: 'survey', disabled: ro, checked: m.survey === true });
+      var bleAdv = el('input', { type: 'checkbox', name: 'ble', disabled: ro, checked: m.ble_adv === true });
+      form.appendChild(el('div', { cls: 'row2' }, [
+        el('label', { cls: 'field' }, ['Wi-Fi channels', ch]),
+        el('label', { cls: 'field' }, ['My APs (BSSID, one per line)', mine])
+      ]));
+      form.appendChild(el('label', { cls: 'field' }, ['SDR receive ranges (MHz, one per line)', sdr]));
+      form.appendChild(el('label', { cls: 'pick' }, [survey, el('span', {}, [el('b', { text: 'List nearby APs' }), el('span', { cls: 'mono', text: 'BSSID, name and signal of every AP heard on these channels' })])]));
+      form.appendChild(el('label', { cls: 'pick' }, [bleAdv, el('span', {}, [el('b', { text: 'Decode BLE advertising' }), el('span', { cls: 'mono', text: 'Address, name and power on 2402 / 2426 / 2480 MHz, when inside the ranges' })])]));
+      d.appendChild(form);
+      if (ro) return;
+      watch(form);
+      var okBox = el('input', { type: 'checkbox', name: 'authorized' });
+      form.appendChild(el('label', { cls: 'confirm' }, [okBox, el('span', { text: 'I am allowed to receive on these channels and frequencies.' })]));
+      var go = el('button', { type: 'submit', cls: 'btn', text: 'Save', disabled: true });
+      okBox.addEventListener('change', function () { go.disabled = !okBox.checked; });
+      form.appendChild(el('div', { cls: 'actions' }, [go]));
+      form.addEventListener('submit', function (ev) {
+        ev.preventDefault();
+        var bad = null;
+        var ranges = sdr.value.split('\n').map(function (x) { return x.trim(); }).filter(Boolean).map(function (l) {
+          var mm = /^([0-9.]+)\s*[-–~\u301c]\s*([0-9.]+)$/.exec(l);
+          if (!mm) { bad = 'Write ranges as "2400 - 2483.5": ' + l; return null; }
+          return [parseFloat(mm[1]), parseFloat(mm[2])];
+        });
+        var chans = lines(ch.value).map(function (c) { if (!/^\d+$/.test(c)) bad = 'Channels must be numbers: ' + c; return parseInt(c, 10); });
+        if (bad) { var a = d.querySelector('.actions:last-child'); var old = a.querySelector('.result'); if (old) old.remove(); a.appendChild(el('span', { cls: 'result err', text: bad })); return; }
+        go.disabled = true;
+        post('monitor', 'api/setup/monitor', { channels: chans, mine: lines(mine.value), rx_mhz: ranges, survey: survey.checked, ble_adv: bleAdv.checked, authorized: okBox.checked });
       });
     },
 
     models: function (d) {
-      var ROLE = { 'gpt-planner': '計画役', 'gpt-worker': '作業役', 'gpt-verifier': '検証役', 'gpt-assistant': '画面のアシスタント' };
-      if (!canWrite()) return readOnlyNote(d);
+      var ROLE = { 'gpt-planner': 'Planner', 'gpt-worker': 'Worker', 'gpt-verifier': 'Verifier', 'gpt-assistant': 'Assistant' };
+      if (!canWrite()) return;
       var exists = S.files.models;
-      d.appendChild(el('h3', { text: 'Sign in with ChatGPT で始める' }));
-      d.appendChild(el('p', { cls: 'lead', text: 'ChatGPT プランの利用枠でモデルを呼ぶ割り当てを書きます。検証役には、作業役と別の系統のモデルを割り当てます。API の鍵でつなぐ接続先(ほかの提供元)は、config.example/models.toml の例を見て手で書きます。' }));
+      var list = (S.models && S.models.models) || [];
+      // Which provider the current assignment uses.
+      var KEYNAME = { openai: 'OpenAI', anthropic: 'Anthropic', compat: 'Compatible endpoint' };
+      var apiModel = list.filter(function (m) { return m.id === 'api-worker'; })[0];
+      var way = !apiModel ? 'siwc' : apiModel.provider === 'anthropic' ? 'anthropic' : /^https:\/\/api\.openai\.com\//.test(apiModel.endpoint || '') ? 'openai' : 'compat';
+
+      // Stored keys. Their content is never shown: they can only be replaced or deleted.
+      if ((S.keys || []).length) {
+        d.appendChild(el('h3', { text: 'API keys' }));
+        S.keys.forEach(function (k) {
+          var inp = el('input', { type: 'password', autocomplete: 'off', spellcheck: 'false', placeholder: 'New key', 'aria-label': (KEYNAME[k.name] || k.name) + ' API key' });
+          var put = el('button', { type: 'button', cls: 'btn ghost', text: k.registered ? 'Replace' : 'Save' });
+          put.addEventListener('click', function () { if (!inp.value.trim()) return; put.disabled = true; post('models', 'api/setup/key', { name: k.name, key: inp.value }); });
+          var row = el('div', { cls: 'keyrow' }, [el('b', { text: KEYNAME[k.name] || k.name }), el('span', { cls: 'st', text: k.registered ? 'Saved' : 'Not set' }), inp, put]);
+          if (k.registered) {
+            var del = el('button', { type: 'button', cls: 'btn ghost', text: 'Delete' });
+            del.addEventListener('click', function () { del.disabled = true; post('models', 'api/setup/key', { name: k.name, key: '' }); });
+            row.appendChild(del);
+          }
+          inp.addEventListener('input', function () { dirty = true; });
+          d.appendChild(row);
+        });
+      }
+
+      d.appendChild(el('h3', { text: 'Provider' }));
       var form = el('form');
-      var cur = {};
-      ((S.models && S.models.models) || []).forEach(function (m) { cur[m.id] = m.api_model; });
-      var inputs = {};
-      var cells = S.modelTemplate.map(function (m) {
-        var i = el('input', { type: 'text', name: m.id, autocomplete: 'off', spellcheck: 'false' });
-        i.value = cur[m.id] || m.api_model;
-        inputs[m.id] = { input: i, base: m.api_model };
-        return el('label', { cls: 'field' }, [(ROLE[m.id] || m.id) + ' のモデル名', i]);
+      var radios = {};
+      [['siwc', 'OpenAI subscription (Sign in with ChatGPT)', 'Uses your ChatGPT plan. Log in from a terminal.'],
+       ['openai', 'OpenAI API key', 'api.openai.com'],
+       ['anthropic', 'Anthropic API key', 'api.anthropic.com'],
+       ['compat', 'OpenAI-compatible endpoint (DeepSeek, …)', 'Any chat/completions endpoint, with its own API key']].forEach(function (w) {
+        var r = el('input', { type: 'radio', name: 'way', value: w[0], checked: w[0] === way });
+        radios[w[0]] = r;
+        form.appendChild(el('label', { cls: 'pick' }, [r, el('span', {}, [el('b', { text: w[1] }), el('span', { cls: 'mono', text: w[2] })])]));
       });
-      form.appendChild(el('div', { cls: 'row2' }, cells));
+      var body = el('div');
+      form.appendChild(body);
       var rep = null;
       if (exists) {
         rep = el('input', { type: 'checkbox', name: 'replace' });
-        form.appendChild(el('label', { cls: 'confirm' }, [rep, el('span', { text: 'いまの models.toml を置き換える(前の中身は控えに残します)。' })]));
+        form.appendChild(el('label', { cls: 'confirm' }, [rep, el('span', { text: 'Replace the current models.toml (a backup is kept).' })]));
       }
-      var go = el('button', { type: 'submit', cls: 'btn', text: 'models.toml に書く', disabled: !!exists });
+      var go = el('button', { type: 'submit', cls: 'btn', text: 'Save', disabled: !!exists });
       if (rep) rep.addEventListener('change', function () { go.disabled = !rep.checked; });
       form.appendChild(el('div', { cls: 'actions' }, [go]));
+      var cur = {};
+      list.forEach(function (m) { cur[m.id] = m; });
+      var fields = {};
+      function text(name, label, value, ph) {
+        var i = el('input', { type: 'text', name: name, autocomplete: 'off', spellcheck: 'false', placeholder: ph || '' });
+        i.value = value || '';
+        fields[name] = i;
+        return el('label', { cls: 'field' }, [label, i]);
+      }
+      function fill() {
+        body.textContent = '';
+        fields = {};
+        var w = form.querySelector('input[name="way"]:checked').value;
+        if (w === 'siwc') {
+          body.appendChild(el('div', { cls: 'row2' }, S.modelTemplate.map(function (m) {
+            var c = cur[m.id];
+            var l = text(m.id, (ROLE[m.id] || m.id) + ' model', (c && c.provider === 'openai_siwc' ? c.api_model : '') || m.api_model);
+            fields[m.id].dataset.base = m.api_model;
+            return l;
+          })));
+        } else {
+          var mine = w === way;
+          var preset = w === 'anthropic' ? ['claude-opus-5-5', 'claude-sonnet-5-5'] : ['', ''];
+          var eg = w === 'compat' ? ['e.g. deepseek-chat', 'e.g. deepseek-reasoner'] : ['model name', 'model name'];
+          body.appendChild(el('p', { cls: 'lead', text: 'The verifier must be a different model from the worker.' }));
+          body.appendChild(el('div', { cls: 'row2' }, [
+            text('worker_model', 'Planner / worker model', (mine && cur['api-worker'].api_model) || preset[0], eg[0]),
+            text('verifier_model', 'Verifier model', (mine && cur['api-verifier'] && cur['api-verifier'].api_model) || preset[1], eg[1])
+          ]));
+          if (w === 'compat') body.appendChild(text('endpoint', 'Endpoint URL (https, up to chat/completions)', (mine && cur['api-worker'].endpoint) || '', 'e.g. https://api.deepseek.com/chat/completions'));
+          var registered = (S.keys || []).some(function (k) { return k.name === w && k.registered; });
+          var key = el('input', { type: 'password', name: 'key', autocomplete: 'off', spellcheck: 'false', placeholder: registered ? 'Saved (enter to replace)' : 'API key' });
+          fields.key = key;
+          body.appendChild(el('label', { cls: 'field' }, ['API key', key]));
+        }
+      }
+      Object.keys(radios).forEach(function (k) { radios[k].addEventListener('change', fill); });
+      fill();
       watch(form);
       form.addEventListener('submit', function (ev) {
         ev.preventDefault();
-        var names = {};
-        Object.keys(inputs).forEach(function (id) { var v = inputs[id].input.value.trim(); if (v && v !== inputs[id].base) names[id] = v; });
+        var w = form.querySelector('input[name="way"]:checked').value;
+        var req = { replace: !!(rep && rep.checked) };
+        if (w === 'siwc') {
+          var names = {};
+          Object.keys(fields).forEach(function (id) { var v = fields[id].value.trim(); if (v && v !== fields[id].dataset.base) names[id] = v; });
+          req.api_models = names;
+        } else {
+          req.mode = 'api'; req.provider = w;
+          req.worker_model = fields.worker_model.value; req.verifier_model = fields.verifier_model.value;
+          if (fields.endpoint) req.endpoint = fields.endpoint.value;
+          if (fields.key.value.trim()) req.key = fields.key.value;
+        }
         go.disabled = true;
-        post('models', 'api/setup/models', { replace: !!(rep && rep.checked), api_models: names });
+        post('models', 'api/setup/models', req);
       });
       d.appendChild(form);
     }
   };
 
   load();
-  // 端末でコマンドを打ったあと、画面を押さなくても進むように。
+  // So the page moves on after a command is typed in a terminal, without pressing anything.
   setInterval(function () { if (!document.hidden) load(); }, 5000);
 })();

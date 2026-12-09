@@ -1,5 +1,5 @@
-# 核とスケジューラ。常設にする場合のユニット(scripts/up.sh は一時ユニットで同じことをする)。
-# 置き場所: /etc/systemd/system/ 。パスは環境に合わせて書き換えること。
+# The kernel and scheduler, as a permanent unit (scripts/up.sh does the same with transient units).
+# Install in /etc/systemd/system/ and adjust the paths. For a project, point --config at projects/<id>/config/harness.toml.
 [Unit]
 Description=Yatimata kernel and scheduler
 After=network.target
@@ -7,9 +7,9 @@ After=network.target
 [Service]
 WorkingDirectory=/opt/yatimata
 ExecStart=/opt/yatimata/bin/yatimata daemon --config /opt/yatimata/config/harness.toml
-# 核が落ちても自動では起動し直さない。成否不明の操作が残りうるので、人間が状態を見てから起動する。
+# Do not restart automatically if the kernel dies: an operation may be left with an unknown outcome, so a human checks the state first.
 Restart=no
-# 止めるときは SIGTERM。核は機材を元の状態に戻してから終わる。
+# Stop with SIGTERM. The kernel puts the devices back the way they were before it exits.
 KillMode=mixed
 TimeoutStopSec=30
 

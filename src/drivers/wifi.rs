@@ -1,10 +1,9 @@
-//! Wi-Fi アダプタ(モニターモード、受信専用)。
+//! Wi-Fi adapter (monitor mode, receive-only).
 //!
-//! `wifi.capture` は、許可範囲にある BSSID とチャンネルのフレームだけを取得する。
-//! キャプチャのフィルタはこのドライバが BSSID から組み立てる。モデルが渡した
-//! フィルタ式は受け取らない。範囲外の端末のフレームは保存されない。
-//!
-//! 能動的なスキャンはプローブ要求を送るので「送信」にあたり、ここには含めない。
+//! `wifi.capture` collects only frames of a BSSID and channel that are in the scope; frames of
+//! stations outside the scope are not stored. The capture filter is built here from the BSSID.
+//! A filter expression supplied by the model is never accepted.
+//! Active scanning sends probe requests, which counts as "transmit", so it is not included here.
 
 use super::proc::{self, ToolRun};
 use super::{cfg_req, cfg_str, Device};
@@ -24,11 +23,11 @@ pub const PCAP_MEDIA: &str = "application/vnd.tcpdump.pcap";
 
 pub struct WifiAdapter {
     id: String,
-    /// 使うインタフェース(例: wlan1)。
+    /// Interface to use (e.g. wlan1).
     iface: String,
-    /// 取得のあいだだけ作るモニター用インタフェースの名前。
+    /// Name of the monitor interface that exists only during a capture.
     mon_iface: String,
-    /// 想定するドライバ名と MAC。違う機材を誤って操作しないために照合する。
+    /// Expected driver name and MAC. Checked so that a different device is never operated by mistake.
     expect_driver: Option<String>,
     expect_mac: Option<String>,
     scratch: PathBuf,
@@ -38,16 +37,16 @@ pub fn build(id: &str, cfg: &toml::Table, base: &Path) -> Result<Arc<dyn Device>
     let iface = cfg_req(cfg, "iface")?.to_string();
     let mon_iface = cfg_str(cfg, "mon_iface").unwrap_or("ymon0").to_string();
     for name in [&iface, &mon_iface] {
-        // インタフェース名はコマンドの引数と sysfs のパスに入るので、形を限定する。
+        // Interface names end up in command arguments and sysfs paths, so restrict their shape.
         if name.is_empty() || name.len() > 15 || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
-            bail!("インタフェース名が不正: {name:?}");
+            bail!("invalid interface name: {name:?}");
         }
     }
     if iface == mon_iface {
-        bail!("iface と mon_iface は別の名前にする");
+        bail!("iface and mon_iface must have different names");
     }
     let expect_mac = match cfg_str(cfg, "expect_mac") {
-        Some(m) => Some(util::normalize_mac(m).ok_or_else(|| anyhow!("expect_mac が MAC アドレスでない"))?),
+        Some(m) => Some(util::normalize_mac(m).ok_or_else(|| anyhow!("expect_mac is not a MAC address"))?),
         None => None,
     };
     Ok(Arc::new(WifiAdapter {
@@ -67,18 +66,18 @@ fn sysfs(iface: &str, rel: &str) -> PathBuf {
 impl WifiAdapter {
     fn mac(&self) -> Result<String> {
         let raw = std::fs::read_to_string(sysfs(&self.iface, "address"))
-            .with_context(|| format!("インタフェース {} がない", self.iface))?;
-        util::normalize_mac(&raw).ok_or_else(|| anyhow!("{} の MAC が読めない", self.iface))
+            .with_context(|| format!("interface {} does not exist", self.iface))?;
+        util::normalize_mac(&raw).ok_or_else(|| anyhow!("cannot read the MAC of {}", self.iface))
     }
 
     fn driver(&self) -> Result<String> {
-        let link = std::fs::read_link(sysfs(&self.iface, "device/driver")).with_context(|| format!("{} のドライバが分からない", self.iface))?;
+        let link = std::fs::read_link(sysfs(&self.iface, "device/driver")).with_context(|| format!("cannot determine the driver of {}", self.iface))?;
         Ok(link.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default())
     }
 
     fn phy(&self) -> Result<String> {
         let name = std::fs::read_to_string(sysfs(&self.iface, "phy80211/name"))
-            .with_context(|| format!("{} は無線インタフェースではない", self.iface))?;
+            .with_context(|| format!("{} is not a wireless interface", self.iface))?;
         Ok(name.trim().to_string())
     }
 
@@ -90,36 +89,35 @@ impl WifiAdapter {
         sysfs(&self.mon_iface, "address").exists()
     }
 
-    /// モニター用インタフェースを作り、指定のチャンネルに合わせる。
     fn monitor_up(&self, channel: u32) -> Result<()> {
         let phy = self.phy()?;
-        // NetworkManager が途中で設定を戻さないよう、一時的に管理から外す。無ければ何もしない。
+        // Unmanage the interface so NetworkManager does not undo our settings. Skipped if nmcli is absent.
         if crate::cap::find_tool("nmcli").is_some() {
             self.quick("nmcli", &["device", "set", &self.iface, "managed", "no"]).ok();
         }
-        proc::expect_ok(self.quick("ip", &["link", "set", &self.iface, "down"])?, "インタフェースの停止")?;
+        proc::expect_ok(self.quick("ip", &["link", "set", &self.iface, "down"])?, "bringing the interface down")?;
         if self.mon_exists() {
             self.quick("iw", &["dev", &self.mon_iface, "del"]).ok();
         }
         proc::expect_ok(
             self.quick("iw", &["phy", &phy, "interface", "add", &self.mon_iface, "type", "monitor"])?,
-            "モニター用インタフェースの作成",
+            "creating the monitor interface",
         )?;
-        proc::expect_ok(self.quick("ip", &["link", "set", &self.mon_iface, "up"])?, "モニター用インタフェースの起動")?;
+        proc::expect_ok(self.quick("ip", &["link", "set", &self.mon_iface, "up"])?, "bringing the monitor interface up")?;
         proc::expect_ok(
             self.quick("iw", &["dev", &self.mon_iface, "set", "channel", &channel.to_string()])?,
-            "チャンネルの設定",
+            "setting the channel",
         )?;
         Ok(())
     }
 
-    /// モニター用インタフェースを消し、元の管理状態に戻す。
+    /// Remove the monitor interface and hand the adapter back to its manager.
     fn monitor_down(&self) -> Result<()> {
         let mut first_err = None;
         if self.mon_exists() {
             match self.quick("iw", &["dev", &self.mon_iface, "del"]) {
                 Ok(r) if r.exit_code == Some(0) => {}
-                Ok(r) => first_err = Some(anyhow!("モニター用インタフェースを消せない: {}", r.stderr.trim())),
+                Ok(r) => first_err = Some(anyhow!("cannot remove the monitor interface: {}", r.stderr.trim())),
                 Err(e) => first_err = Some(e),
             }
         }
@@ -145,22 +143,22 @@ impl Device for WifiAdapter {
         let (mac, driver, phy) = (self.mac()?, self.driver()?, self.phy()?);
         if let Some(want) = &self.expect_mac {
             if *want != mac {
-                bail!("{} の MAC が想定と違う(想定 {want}、実際 {mac})。別の機材の可能性があるので使わない", self.iface);
+                bail!("the MAC of {} differs from the expected one (expected {want}, actual {mac}). It may be a different device, so it will not be used", self.iface);
             }
         }
         if let Some(want) = &self.expect_driver {
             if *want != driver {
-                bail!("{} のドライバが想定と違う(想定 {want}、実際 {driver})", self.iface);
+                bail!("the driver of {} differs from the expected one (expected {want}, actual {driver})", self.iface);
             }
         }
-        // SAFETY: geteuid は副作用のない問い合わせ。
+        // SAFETY: geteuid is a query with no side effects.
         let root = unsafe { libc::geteuid() } == 0;
         Ok(json!({"iface": self.iface, "mac": mac, "driver": driver, "phy": phy,
-                  "can_configure": root, "note": if root { Value::Null } else { json!("モニターモードの設定には root 権限が要る") }}))
+                  "can_configure": root, "note": if root { Value::Null } else { json!("setting up monitor mode needs root") }}))
     }
     fn stop(&self) -> Result<()> {
         proc::kill_for(&self.id);
-        // 子プロセスが終わるのを少し待ってから、インタフェースを片付ける。
+        // Wait briefly for child processes to exit, then clean up the interface.
         for _ in 0..50 {
             if proc::active_for(&self.id) == 0 {
                 break;
@@ -175,27 +173,29 @@ impl Device for WifiAdapter {
     fn as_any(&self) -> &dyn Any {
         self
     }
+    fn shared_lock_key(&self) -> Option<String> {
+        Some(format!("wifi-{}", self.iface))
+    }
 }
 
-/// モニター(画面で見続けるための短い受信)。1 チャンネルに合わせて `dwell` だけ受け、
-/// ビーコンとプローブ応答の pcap をメモリに読んで返す。ファイルは残さない。
-/// `only_bssid` があるときは、その BSSID が出したものだけを通す(許可範囲の対象だけを見るとき)。
-/// フレームは先頭 400 バイトまでしか取らない。
+/// Short receive for the live view: tune to one channel, listen for `dwell`, and return the pcap of beacons and
+/// probe responses from memory (first 400 bytes of each frame). No file is left behind.
+/// With `only_bssid`, only frames sent by those BSSIDs pass (used when only targets in the scope may be shown).
 pub fn survey(dev: &WifiAdapter, channel: u32, dwell: Duration, only_bssid: Option<&[String]>, cancel: &std::sync::atomic::AtomicBool) -> Result<Vec<u8>> {
     dev.probe()?;
-    let tcpdump = crate::cap::find_tool("tcpdump").ok_or_else(|| anyhow!("tcpdump がない"))?;
+    let tcpdump = crate::cap::find_tool("tcpdump").ok_or_else(|| anyhow!("tcpdump not found"))?;
     std::fs::create_dir_all(&dev.scratch).ok();
     let out_path = dev.scratch.join(format!("monitor-{}.pcap", dev.id));
     if let Err(e) = dev.monitor_up(channel) {
         dev.monitor_down().ok();
-        return Err(e.context("モニターモードの準備"));
+        return Err(e.context("preparing monitor mode"));
     }
     let mut args: Vec<String> = ["-i", &dev.mon_iface, "-n", "-U", "-s", "400", "-y", "IEEE802_11_RADIO", "-w"].iter().map(|s| s.to_string()).collect();
     args.push(out_path.to_string_lossy().to_string());
     if unsafe { libc::geteuid() } == 0 {
         args.extend(["-Z".to_string(), "root".to_string()]);
     }
-    // フィルタはここで組み立てる。
+    // The filter is built here.
     args.extend(["(", "type", "mgt", "subtype", "beacon", "or", "type", "mgt", "subtype", "probe-resp", ")"].iter().map(|s| s.to_string()));
     if let Some(list) = only_bssid {
         args.extend(["and".to_string(), "(".to_string()]);
@@ -217,22 +217,22 @@ pub fn survey(dev: &WifiAdapter, channel: u32, dwell: Duration, only_bssid: Opti
         stop_signal: libc::SIGINT,
         scratch: &dev.scratch,
     });
-    // 成否にかかわらず、必ず機材を元に戻す。
+    // Always put the device back, whether or not the capture worked.
     let teardown = dev.monitor_down();
     let data = std::fs::read(&out_path);
     std::fs::remove_file(&out_path).ok();
     let run = run?;
     if run.cancelled {
-        bail!("取り消された");
+        bail!("cancelled");
     }
     if !run.timed_out && run.exit_code != Some(0) {
-        bail!("tcpdump が失敗した: {}", run.stderr.trim().lines().last().unwrap_or(""));
+        bail!("tcpdump failed: {}", run.stderr.trim().lines().last().unwrap_or(""));
     }
-    teardown.context("モニターモードの後片付け")?;
-    data.map_err(|_| anyhow!("tcpdump が出力を作らなかった: {}", run.stderr.trim().lines().last().unwrap_or("")))
+    teardown.context("cleaning up monitor mode")?;
+    data.map_err(|_| anyhow!("tcpdump produced no output: {}", run.stderr.trim().lines().last().unwrap_or("")))
 }
 
-/// tcpdump が終了時に出す統計を読む。(取得数, フィルタ通過数, カーネルでの取りこぼし)
+/// Read the statistics tcpdump prints on exit: (captured, received by filter, dropped by kernel).
 pub fn parse_tcpdump_stats(stderr: &str) -> (Option<i64>, Option<i64>, Option<i64>) {
     let grab = |suffix: &str| -> Option<i64> {
         stderr
@@ -244,7 +244,7 @@ pub fn parse_tcpdump_stats(stderr: &str) -> (Option<i64>, Option<i64>, Option<i6
     (grab("packets captured"), grab("packets received by filter"), grab("packets dropped by kernel"))
 }
 
-/// `wifi.capture`: モニターモードで、指定した BSSID とチャンネルのフレームを取得する。
+/// `wifi.capture`: capture frames of the given BSSID and channel in monitor mode.
 pub struct WifiCapture;
 
 impl Capability for WifiCapture {
@@ -255,13 +255,13 @@ impl Capability for WifiCapture {
         Effect::Passive
     }
     fn description(&self) -> &'static str {
-        "モニターモードで、指定した BSSID とチャンネルのフレームを受信して pcap として保存する。何も送信しない"
+        "Receive frames of the given BSSID and channel in monitor mode and save them as a pcap. Transmits nothing"
     }
     fn schema(&self) -> Schema {
         Schema(vec![
-            Field::req("bssid", Ty::Mac, "対象の BSSID(許可範囲と照合される)"),
-            Field::req("channel", Ty::Int { min: 1, max: 177 }, "チャンネル(許可範囲と照合される)"),
-            Field::opt("duration_s", Ty::Int { min: 1, max: 3600 }, "取得する秒数。省略時は 10。上限は許可範囲で決まる"),
+            Field::req("bssid", Ty::Mac, "Target BSSID (checked against the scope)"),
+            Field::req("channel", Ty::Int { min: 1, max: 177 }, "Channel (checked against the scope)"),
+            Field::opt("duration_s", Ty::Int { min: 1, max: 3600 }, "Seconds to capture. Default 10. The upper limit comes from the scope"),
         ])
     }
     fn device_kind(&self) -> Option<&'static str> {
@@ -283,13 +283,13 @@ impl Capability for WifiCapture {
         if duration_ms > env.scope.op_time_ms {
             return Err(Refusal::new(
                 reason::ARGUMENT_OUT_OF_RANGE,
-                format!("duration_s は許可範囲の上限 {} 秒まで", env.scope.op_time_ms / 1000),
+                format!("duration_s may be at most the scope limit of {} s", env.scope.op_time_ms / 1000),
             ));
         }
         let dev = env
             .devices
             .first_of_kind(KIND)
-            .ok_or_else(|| Refusal::new(reason::DEVICE_UNAVAILABLE, "Wi-Fi アダプタが登録されていない"))?;
+            .ok_or_else(|| Refusal::new(reason::DEVICE_UNAVAILABLE, "no Wi-Fi adapter is registered"))?;
         let mut a = args.clone();
         a.insert("duration_s".into(), json!(duration_ms / 1000));
         Ok(Checked {
@@ -303,18 +303,18 @@ impl Capability for WifiCapture {
     }
     fn execute(&self, c: &Checked, ctx: &ExecCtx) -> Result<Output> {
         let dev_id = c.device_id.as_deref().unwrap_or("");
-        let dev: &WifiAdapter = ctx.devices.downcast(dev_id).ok_or_else(|| anyhow!("機材 {dev_id} が Wi-Fi アダプタではない"))?;
+        let dev: &WifiAdapter = ctx.devices.downcast(dev_id).ok_or_else(|| anyhow!("device {dev_id} is not a Wi-Fi adapter"))?;
         let bssid = c.args["bssid"].as_str().unwrap_or("").to_ascii_lowercase();
         let channel = c.args["channel"].as_i64().unwrap_or(0) as u32;
-        // 触る前に、想定どおりの機材かを確かめる。
+        // Before touching it, check that it is the device we expect.
         dev.probe()?;
-        let tcpdump = crate::cap::find_tool("tcpdump").ok_or_else(|| anyhow!("tcpdump がない"))?;
+        let tcpdump = crate::cap::find_tool("tcpdump").ok_or_else(|| anyhow!("tcpdump not found"))?;
         let out_path = ctx.store.tmp_dir().join(format!("{}.pcap", ctx.call_id));
 
         let setup = dev.monitor_up(channel);
         if let Err(e) = setup {
             dev.monitor_down().ok();
-            return Err(e.context("モニターモードの準備"));
+            return Err(e.context("preparing monitor mode"));
         }
         let started_ns = util::utc_ns();
         let size_limit = c.size_limit;
@@ -323,11 +323,11 @@ impl Capability for WifiCapture {
         let mut args: Vec<String> =
             ["-i", &dev.mon_iface, "-n", "-U", "-y", "IEEE802_11_RADIO", "-w"].iter().map(|s| s.to_string()).collect();
         args.push(out_path.to_string_lossy().to_string());
-        // root で動かすとき、tcpdump が権限を落として出力先に書けなくなるのを避ける。
+        // When running as root, keep tcpdump from dropping privileges and losing write access to the output.
         if unsafe { libc::geteuid() } == 0 {
             args.extend(["-Z".to_string(), "root".to_string()]);
         }
-        // フィルタはここで組み立てる。対象の BSSID が関わるフレームだけを通す。
+        // The filter is built here. Only frames involving the target BSSID pass.
         for (i, addr) in ["addr1", "addr2", "addr3"].iter().enumerate() {
             if i > 0 {
                 args.push("or".into());
@@ -345,21 +345,21 @@ impl Capability for WifiCapture {
             scratch: &dev.scratch,
         });
         let ended_ns = util::utc_ns();
-        // 成否にかかわらず、必ず機材を元に戻す。
+        // Always put the device back, whether or not the capture worked.
         let teardown = dev.monitor_down();
         let run = run?;
         if run.cancelled {
             std::fs::remove_file(&out_path).ok();
-            bail!("取り消された");
+            bail!("cancelled");
         }
-        // 時間で止めるのが正常な終わり方。それ以外で終了コードが 0 でなければ失敗。
+        // Stopping on time is the normal way to finish. Any other non-zero exit is a failure.
         if !run.timed_out && !run.stopped_early && run.exit_code != Some(0) {
             std::fs::remove_file(&out_path).ok();
-            bail!("tcpdump が失敗した: {}", run.stderr.trim().lines().last().unwrap_or(""));
+            bail!("tcpdump failed: {}", run.stderr.trim().lines().last().unwrap_or(""));
         }
-        teardown.context("モニターモードの後片付け")?;
+        teardown.context("cleaning up monitor mode")?;
         if !out_path.exists() {
-            bail!("tcpdump が出力を作らなかった: {}", run.stderr.trim().lines().last().unwrap_or(""));
+            bail!("tcpdump produced no output: {}", run.stderr.trim().lines().last().unwrap_or(""));
         }
         let (captured, received, dropped) = parse_tcpdump_stats(&run.stderr);
         let data = std::fs::read(&out_path)?;
@@ -406,6 +406,6 @@ mod tests {
         assert!(mk("wlan1").is_ok());
         assert!(mk("wlan1; reboot").is_err());
         assert!(mk("../../etc").is_err());
-        assert!(mk("ymon0").is_err(), "モニター用の名前と同じにはできない");
+        assert!(mk("ymon0").is_err(), "must not be the same as the monitor interface name");
     }
 }

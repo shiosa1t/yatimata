@@ -1,10 +1,8 @@
-//! 2 つのグラフへの読み書き(設計書 4 章)と Context Builder。
+//! Reading and writing the two graphs, and the Context Builder.
 //!
-//! - 探索グラフ: 仕事(やったこと)。計画役が切り出し、作業役が結果を書く。
-//! - 資産グラフ: 資産(分かったこと)。実機の観測か検証でしか確からしさは上がらない。
-//!
-//! 書き込みはすべて核のイベントとして行い、役割ごとに書けるものを分ける(設計書 6 章)。
-//! 計画役は仕事の定義だけ、作業役は自分の仕事の結果と候補だけを書ける。
+//! The exploration graph holds jobs (what was done); the asset graph holds assets (what is known), whose confidence
+//! rises only through observation of the device or verification. Every write is a kernel event, and each role may
+//! write only certain things: the planner only job definitions, a worker only the result and candidates of its own job.
 
 use crate::config::split;
 use crate::effect::Effect;
@@ -14,19 +12,17 @@ use crate::util;
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 
-/// 1 回の計画で切り出せる仕事の上限。
 const MAX_JOBS_PER_PLAN: usize = 8;
-/// 同じ仕事をやり直せる回数(RETRY_OF の連なりの長さ)。
+/// How many times the same job may be retried (the length of the RETRY_OF chain).
 const MAX_RETRY_CHAIN: i64 = 3;
-/// 仕事 1 つあたりのモデル予算の既定値(トークン)。
+/// Default model budget per job (tokens).
 const DEFAULT_JOB_TOKENS: i64 = 150_000;
-/// 仕事 1 つが残せる覚え書きの数。
 const MAX_NOTES_PER_JOB: i64 = 40;
-/// 判定器の観測を、直前の操作に結び付けるときの猶予(起動や無応答の検出にかかる時間)。
+/// Grace period for tying an oracle observation to the preceding operation (time to detect a boot or a hang).
 const ANOMALY_GRACE_NS: i64 = 3_000_000_000;
-/// 自動で立てる候補の再現手順に含める操作の数の上限。
+/// Upper limit of operations included in the reproduction steps of an automatically raised candidate.
 const ANOMALY_MAX_STEPS: usize = 12;
-/// 文字数からトークン数を見積もる係数。日本語が混ざるので控えめに 2 文字 1 トークンとする。
+/// Characters per token for estimates. Conservatively 2, since non-ASCII text may be mixed in.
 const CHARS_PER_TOKEN: usize = 2;
 
 fn text(v: &Value, key: &str, max: usize) -> Option<String> {
@@ -37,7 +33,7 @@ fn strs(v: &Value, key: &str) -> Vec<String> {
     v.get(key).and_then(|x| x.as_array()).map(|a| a.iter().filter_map(|s| s.as_str().map(str::to_string)).collect()).unwrap_or_default()
 }
 
-/// モデルが書いた文章であることを示す包み。事実(実機の観測)と区別する(設計書 2.2)。
+/// A wrapper marking text written by a model, to tell it apart from facts (observations of the device).
 fn model_text(s: &Value) -> Value {
     if s.is_null() {
         Value::Null
@@ -46,25 +42,25 @@ fn model_text(s: &Value) -> Value {
     }
 }
 
-/// 目的と仮説を正規化して、重複した仕事を見つけるための鍵にする。
+/// Normalize the objective and hypothesis into a key for finding duplicate jobs.
 fn job_key(asset: &str, objective: &str, hypothesis: Option<&str>) -> String {
     let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
     util::sha256_hex(format!("{asset}|{}|{}", norm(objective), norm(hypothesis.unwrap_or(""))).as_bytes())
 }
 
 impl Kernel {
-    // ---------- 予算 ----------
+    // ---------- Budget ----------
 
-    /// 予算の使用状況(設計書 5.2、11 章)。実機時間・モデル呼び出し量・経過時間は独立した制約。
+    /// Budget usage. Device time, model usage and elapsed time are independent constraints.
     pub fn budget_view(&self, run_id: &str) -> Result<Value> {
-        let run = self.store.query_one("SELECT * FROM runs WHERE run_id = ?1", &[&run_id])?.ok_or_else(|| anyhow!("実行 {run_id} はない"))?;
+        let run = self.store.query_one("SELECT * FROM runs WHERE run_id = ?1", &[&run_id])?.ok_or_else(|| anyhow!("no such run: {run_id}"))?;
         let b = &run["config"]["budget"];
         let device_total = b["device_time_ms"].as_i64().unwrap_or(0);
         let token_total = b["model_tokens"].as_i64().unwrap_or(0);
         let wall_total = b["wall_time_ms"].as_i64().unwrap_or(0);
         let ledger = |kind: &str| self.store.scalar_i64("SELECT COALESCE(SUM(ms), 0) FROM time_ledger WHERE run_id = ?1 AND kind = ?2", &[&run_id, &kind]);
         let (used_explore, used_verify, used_recovery) = (ledger("occupancy_explore")?, ledger("occupancy_verify")?, ledger("recovery")?);
-        // まだ終わっていない仕事の分は予約として押さえ、並列の仕事による超過を防ぐ。
+        // The share of jobs not yet finished is held as a reservation, to prevent overruns by parallel jobs.
         let reserved_explore = self.store.scalar_i64(
             "SELECT COALESCE(SUM(json_extract(budget_json, '$.device_ms')), 0) FROM jobs
              WHERE run_id = ?1 AND uses_device = 1 AND kind = 'explore' AND status IN ('pending', 'running')",
@@ -76,7 +72,7 @@ impl Kernel {
         let wall_used = if same_boot {
             (util::mono_ns() - run["started_mono_ns"].as_i64().unwrap_or(0)) / 1_000_000
         } else {
-            // 起動をまたいだ場合は単調時計が使えないので、UTC の差で代える。
+            // Across a reboot the monotonic clock cannot be used, so the UTC difference stands in.
             (util::utc_ns() - run["started_utc_ns"].as_i64().unwrap_or(0)) / 1_000_000
         };
         let dev = |name: &str, share: f64, used: i64, reserved: i64| {
@@ -106,49 +102,49 @@ impl Kernel {
         }))
     }
 
-    // ---------- 仕事 ----------
+    // ---------- Jobs ----------
 
-    /// 仕事を 1 つ作る。拒否の場合は (理由, 詳細) を返す。
+    /// Create one job. On refusal, returns (reason, detail).
     pub fn create_job(&self, run_id: &str, spec: &Value, actor: &str) -> std::result::Result<String, (String, String)> {
         let rej = |r: &str, d: String| (r.to_string(), d);
-        let asset = text(spec, "primary_asset_id", 200).ok_or_else(|| rej("invalid_job", "primary_asset_id がない".into()))?;
-        let objective = text(spec, "objective", 600).ok_or_else(|| rej("invalid_job", "objective がない".into()))?;
+        let asset = text(spec, "primary_asset_id", 200).ok_or_else(|| rej("invalid_job", "primary_asset_id is missing".into()))?;
+        let objective = text(spec, "objective", 600).ok_or_else(|| rej("invalid_job", "objective is missing".into()))?;
         let hypothesis = text(spec, "hypothesis", 600);
         let success = text(spec, "success_criteria", 600);
-        // 主対象と関連資産のそれぞれについて、許可範囲を検査する(設計書 5.1)。
+        // The primary target and every related asset must be in scope.
         let related = strs(spec, "related_asset_ids");
         for a in std::iter::once(&asset).chain(related.iter()) {
             if !self.asset_in_scope(a) {
-                return Err(rej("asset_out_of_scope", format!("資産 {a} は許可範囲の外")));
+                return Err(rej("asset_out_of_scope", format!("asset {a} is out of scope")));
             }
         }
         let known = |a: &str| self.store.query_one("SELECT asset_id FROM assets WHERE asset_id = ?1", &[&a]).ok().flatten().is_some();
         if !known(&asset) {
-            return Err(rej("unknown_asset", format!("資産 {asset} は資産グラフにない")));
+            return Err(rej("unknown_asset", format!("asset {asset} is not in the asset graph")));
         }
-        // 操作は、このビルドで有効なものに限る。実機に触れる操作を含むかどうかは核が決める。
+        // Only operations enabled in this build. The kernel, not the planner, decides whether the job touches a device.
         let ops = strs(spec, "allowed_ops");
         let mut uses_device = false;
         for op in &ops {
             match self.caps.get(op) {
                 Some(e) if e.disabled.is_none() => uses_device |= e.cap.effect().touches_target(),
-                Some(e) => return Err(rej("operation_unavailable", format!("操作 {op} は使えない: {}", e.disabled.clone().unwrap_or_default()))),
-                None => return Err(rej("operation_unavailable", format!("操作 {op} はこのビルドにない"))),
+                Some(e) => return Err(rej("operation_unavailable", format!("operation {op} is unavailable: {}", e.disabled.clone().unwrap_or_default()))),
+                None => return Err(rej("operation_unavailable", format!("operation {op} is not in this build"))),
             }
         }
         let kind = spec.get("kind").and_then(|v| v.as_str()).unwrap_or("explore");
         if !matches!(kind, "explore" | "verify") {
-            return Err(rej("invalid_job", format!("kind が不正: {kind}")));
+            return Err(rej("invalid_job", format!("invalid kind: {kind}")));
         }
         let deps = strs(spec, "depends_on");
         for d in &deps {
             if self.store.query_one("SELECT job_id FROM jobs WHERE job_id = ?1 AND run_id = ?2", &[d, &run_id]).ok().flatten().is_none() {
-                return Err(rej("unknown_dependency", format!("依存先の仕事 {d} がない")));
+                return Err(rej("unknown_dependency", format!("dependency job {d} does not exist")));
             }
         }
         let retry_of = text(spec, "retry_of", 80);
         if let Some(r) = &retry_of {
-            // やり直しの連なりに上限を置く。計画役の判断だけで際限なく再試行させない。
+            // The retry chain has an upper limit. The planner's judgement alone must not cause endless retries.
             let mut depth = 1;
             let mut cur = r.clone();
             while let Ok(Some(row)) = self.store.query_one("SELECT dst FROM job_edges WHERE src = ?1 AND type = 'RETRY_OF'", &[&cur]) {
@@ -159,10 +155,10 @@ impl Kernel {
                 }
             }
             if depth >= MAX_RETRY_CHAIN {
-                return Err(rej("retry_limit", format!("やり直しは {MAX_RETRY_CHAIN} 回まで")));
+                return Err(rej("retry_limit", format!("at most {MAX_RETRY_CHAIN} retries")));
             }
         } else if kind == "explore" {
-            // 同じ資産・目的・仮説の仕事がすでにあれば作らない(重複試行の防止)。
+            // No second job with the same asset, objective and hypothesis (prevents duplicate attempts).
             let key = job_key(&asset, &objective, hypothesis.as_deref());
             let dup = self
                 .store
@@ -171,10 +167,10 @@ impl Kernel {
                 .into_iter()
                 .find(|j| job_key(j["primary_asset_id"].as_str().unwrap_or(""), j["objective"].as_str().unwrap_or(""), j["hypothesis"].as_str()) == key);
             if let Some(d) = dup {
-                return Err(rej("duplicate_job", format!("同じ内容の仕事がすでにある: {}", d["job_id"].as_str().unwrap_or(""))));
+                return Err(rej("duplicate_job", format!("a job with the same content already exists: {}", d["job_id"].as_str().unwrap_or(""))));
             }
         }
-        // 予算の予約。割り当て済みの分を押さえ、足りなければ新しい仕事は作らない。
+        // Budget reservation. Hold what is already allocated; if it is not enough, no new job is created.
         let want = |key: &str, default: i64, cap: i64| spec.get("budget").and_then(|b| b.get(key)).and_then(|v| v.as_i64()).unwrap_or(default).clamp(1, cap);
         let device_ms = if uses_device { want("device_ms", self.cfg.job_occupancy_ms, self.cfg.job_occupancy_ms) } else { 0 };
         let wall_ms = want("wall_ms", self.cfg.job_time_ms, self.cfg.job_time_ms);
@@ -183,7 +179,7 @@ impl Kernel {
             let view = self.budget_view(run_id).map_err(|e| rej("internal", e.to_string()))?;
             let remaining = view["device"]["explore"]["remaining_ms"].as_i64().unwrap_or(0);
             if remaining < device_ms {
-                return Err(rej("budget_exhausted", format!("探索用の実機時間が足りない(残り {remaining} ms、必要 {device_ms} ms)")));
+                return Err(rej("budget_exhausted", format!("not enough device time for exploration ({remaining} ms left, {device_ms} ms needed)")));
             }
         }
         let job_id = util::new_id("job");
@@ -207,7 +203,7 @@ impl Kernel {
         Ok(job_id)
     }
 
-    /// 計画役の提出を受け入れる。古いグラフを見て立てた計画は書き込ませない(設計書 2.2)。
+    /// Accept the planner's submission. A plan made from an old graph is not written.
     pub fn plan_submit(&self, run_id: &str, base_revision: i64, plan: &Value, actor: &str) -> Result<Value> {
         let current = self.store.revision()?;
         if base_revision != current {
@@ -218,10 +214,10 @@ impl Kernel {
         let (mut created, mut rejected) = (Vec::new(), Vec::new());
         for (i, spec) in jobs.iter().enumerate() {
             if i >= MAX_JOBS_PER_PLAN {
-                rejected.push(json!({"index": i, "reason": "too_many_jobs", "detail": format!("1 回の計画で作れる仕事は {MAX_JOBS_PER_PLAN} 個まで")}));
+                rejected.push(json!({"index": i, "reason": "too_many_jobs", "detail": format!("one plan may create at most {MAX_JOBS_PER_PLAN} jobs")}));
                 continue;
             }
-            // 計画役が書けるのは探索の仕事の定義だけ。検証の仕事は核が作る。
+            // The planner may write only definitions of exploration jobs. Verification jobs are created by the kernel.
             let mut spec = spec.clone();
             if let Some(o) = spec.as_object_mut() {
                 o.insert("kind".into(), json!("explore"));
@@ -245,19 +241,19 @@ impl Kernel {
         Ok(json!({"accepted": true, "created": created, "rejected": rejected, "done": done}))
     }
 
-    /// 作業役の報告を受け入れる。書けるのは自分の仕事の結果と発見候補だけ。
+    /// Accept a worker's report. It may write only the result of its own job and finding candidates.
     pub fn job_report(&self, grant: &Grant, report: &Value) -> Result<Value> {
-        let job_id = grant.job_id.as_deref().ok_or_else(|| anyhow!("仕事に結び付いていない権限では報告できない"))?;
-        let job = self.store.query_one("SELECT * FROM jobs WHERE job_id = ?1", &[&job_id])?.ok_or_else(|| anyhow!("仕事 {job_id} はない"))?;
+        let job_id = grant.job_id.as_deref().ok_or_else(|| anyhow!("a grant that is not tied to a job cannot report"))?;
+        let job = self.store.query_one("SELECT * FROM jobs WHERE job_id = ?1", &[&job_id])?.ok_or_else(|| anyhow!("no such job: {job_id}"))?;
         if job["status"] != job_status::RUNNING {
-            return Err(anyhow!("仕事 {job_id} は実行中ではない"));
+            return Err(anyhow!("job {job_id} is not running"));
         }
         let run_id = job["run_id"].as_str().unwrap_or("");
         let status = report.get("status").and_then(|v| v.as_str()).unwrap_or(job_status::DONE);
         if !matches!(status, job_status::DONE | job_status::EXHAUSTED | job_status::BLOCKED | job_status::FAILED) {
-            return Err(anyhow!("報告できる状態は done / exhausted / blocked / failed"));
+            return Err(anyhow!("the reportable states are done / exhausted / blocked / failed"));
         }
-        // 証拠への参照は、この仕事の呼び出しと通信記録に限る。
+        // References to evidence are limited to this job's calls and records.
         let own = |r: &str| -> bool {
             let found = match r.split_once(':') {
                 Some(("call", id)) => self.store.query_one("SELECT call_id FROM calls WHERE call_id = ?1 AND job_id = ?2", &[&id, &job_id]),
@@ -271,15 +267,15 @@ impl Kernel {
         let (mut cand_ids, mut cand_rejected) = (Vec::new(), Vec::new());
         for (i, c) in report.get("candidates").and_then(|v| v.as_array()).cloned().unwrap_or_default().iter().enumerate() {
             let refs: Vec<String> = strs(c, "evidence_refs").into_iter().filter(|r| own(r)).collect();
-            // 発見候補は通信記録への参照が必須。記録にひも付かない申告は数えない。
+            // A finding candidate must reference a record. A claim not tied to a record is not counted.
             if !refs.iter().any(|r| r.starts_with("rec:")) {
-                cand_rejected.push(json!({"index": i, "reason": "no_evidence", "detail": "この仕事の通信記録(rec:...)への参照が要る"}));
+                cand_rejected.push(json!({"index": i, "reason": "no_evidence", "detail": "a reference to a record of this job (rec:...) is required"}));
                 self.emit(NewEvent::new(&grant.principal, "candidate.rejected", json!({"reason": "no_evidence", "title": text(c, "title", 200)})).run(Some(run_id)).job(Some(job_id)))?;
                 continue;
             }
             let asset = text(c, "asset_id", 200).unwrap_or_else(|| job["primary_asset_id"].as_str().unwrap_or("").to_string());
             if asset.split('#').next() != job["primary_asset_id"].as_str().and_then(|a| a.split('#').next()) {
-                cand_rejected.push(json!({"index": i, "reason": "asset_mismatch", "detail": "候補の資産がこの仕事の対象と違う"}));
+                cand_rejected.push(json!({"index": i, "reason": "asset_mismatch", "detail": "the candidate's asset differs from this job's target"}));
                 continue;
             }
             let candidate_id = util::new_id("cand");
@@ -288,7 +284,7 @@ impl Kernel {
                     &grant.principal,
                     "candidate.submitted",
                     json!({
-                        "candidate_id": candidate_id, "asset_id": asset, "title": text(c, "title", 200).unwrap_or_else(|| "(無題)".into()),
+                        "candidate_id": candidate_id, "asset_id": asset, "title": text(c, "title", 200).unwrap_or_else(|| "(untitled)".into()),
                         "claim": text(c, "claim", 2000), "security_property": text(c, "security_property", 80),
                         "evidence_refs": refs, "repro": c.get("repro").cloned().unwrap_or(json!({})),
                     }),
@@ -299,7 +295,7 @@ impl Kernel {
             cand_ids.push(json!(candidate_id));
         }
 
-        // モデルが提案した下位の資産。推測なので HYPOTHESIS として入れ、事実には昇格させない。
+        // Sub-assets proposed by the model. They are guesses, so they enter as HYPOTHESIS and are not promoted to facts.
         let mut new_assets = Vec::new();
         for a in report.get("assets").and_then(|v| v.as_array()).cloned().unwrap_or_default().iter().take(8) {
             let Some(name) = text(a, "name", 48) else { continue };
@@ -340,31 +336,30 @@ impl Kernel {
             .job(Some(job_id)),
         )?;
         if status == job_status::BLOCKED {
-            // 承認待ち・安全上の判断が要る仕事は、人間の審査に回す。別のモデルへ自動では回さない(設計書 7.2)。
+            // Jobs waiting for approval or a safety judgement go to human review, never automatically to another model.
             self.emit(NewEvent::new("kernel", "review.required", json!({"job_id": job_id, "reason": reason})).run(Some(run_id)).job(Some(job_id)))?;
         }
         Ok(json!({"accepted": true, "status": status, "candidates": cand_ids, "rejected_candidates": cand_rejected, "assets": new_assets}))
     }
 
-    /// 仕事の間に型付きの関係を張る。
+    /// Create a typed relation between jobs.
     pub fn job_edge(&self, run_id: &str, src: &str, dst: &str, ty: &str) -> Result<()> {
         if !JOB_EDGE_TYPES.contains(&ty) {
-            return Err(anyhow!("仕事の関係の型が不正: {ty}"));
+            return Err(anyhow!("invalid job relation type: {ty}"));
         }
         self.emit(NewEvent::new("kernel", "job.edge", json!({"src": src, "dst": dst, "type": ty})).run(Some(run_id)))?;
         Ok(())
     }
 
-    // ---------- 覚え書き ----------
+    // ---------- Notes ----------
 
-    /// 作業役が、仕事の途中でわかったことを残す。
-    /// 仕事が予算切れや時間切れで終わっても残り、計画役と後続の仕事の文脈に入る。
-    /// モデルが書いた文章なので、事実(実機の観測)とは区別して扱う。
+    /// A worker leaves what it learned in the middle of a job. The note remains even if the job runs out of budget
+    /// or time, and enters the context of the planner and of later jobs. It is model text, kept apart from facts.
     pub fn job_note(&self, grant: &Grant, note: &str) -> Result<Value> {
-        let job_id = grant.job_id.as_deref().ok_or_else(|| anyhow!("仕事に結び付いていない権限では書けない"))?;
-        let job = self.store.query_one("SELECT run_id, status, primary_asset_id FROM jobs WHERE job_id = ?1", &[&job_id])?.ok_or_else(|| anyhow!("仕事 {job_id} はない"))?;
+        let job_id = grant.job_id.as_deref().ok_or_else(|| anyhow!("a grant that is not tied to a job cannot write notes"))?;
+        let job = self.store.query_one("SELECT run_id, status, primary_asset_id FROM jobs WHERE job_id = ?1", &[&job_id])?.ok_or_else(|| anyhow!("no such job: {job_id}"))?;
         if job["status"] != job_status::RUNNING {
-            return Err(anyhow!("仕事 {job_id} は実行中ではない"));
+            return Err(anyhow!("job {job_id} is not running"));
         }
         let note = util::sanitize_untrusted(note.trim(), 500);
         if note.is_empty() {
@@ -372,14 +367,14 @@ impl Kernel {
         }
         let n = self.store.scalar_i64("SELECT COUNT(*) FROM events WHERE kind = 'job.noted' AND job_id = ?1", &[&job_id])?;
         if n >= MAX_NOTES_PER_JOB {
-            return Ok(json!({"saved": false, "reason": "note_limit", "detail": format!("覚え書きは 1 つの仕事で {MAX_NOTES_PER_JOB} 個まで")}));
+            return Ok(json!({"saved": false, "reason": "note_limit", "detail": format!("one job may leave at most {MAX_NOTES_PER_JOB} notes")}));
         }
         let run_id = job["run_id"].as_str().unwrap_or("");
         self.emit(NewEvent::new(&grant.principal, "job.noted", json!({"job_id": job_id, "asset_id": job["primary_asset_id"], "text": note})).run(Some(run_id)).job(Some(job_id)))?;
         Ok(json!({"saved": true, "notes_in_job": n + 1}))
     }
 
-    /// この実行で残された覚え書き。`root` を渡すと、その資産(と下位の資産)の分だけを返す。
+    /// Notes left in this run. With `root`, only those of that asset (and its sub-assets).
     fn notes(&self, run_id: &str, root: Option<&str>) -> Result<Vec<Value>> {
         let rows = self.store.query("SELECT job_id, payload FROM events WHERE kind = 'job.noted' AND run_id = ?1 ORDER BY seq", &[&run_id])?;
         Ok(rows
@@ -400,11 +395,10 @@ impl Kernel {
             .collect())
     }
 
-    // ---------- 判定器の観測からの候補 ----------
+    // ---------- Candidates from oracle observations ----------
 
-    /// 終わった探索の仕事を、判定器の観測と突き合わせる。仕事ごとに 1 回だけ行う。
-    /// 判定器の観測は遅れて届く(起動の検出、無応答の判定)ので、最後の操作から猶予が過ぎるまで待つ。
-    /// まだ待っている仕事があれば true を返す。
+    /// Match each finished exploration job against the oracle's observations, once per job. Observations arrive late
+    /// (boot and hang detection), so a job waits out the grace period after its last operation. Returns true if some job is still waiting.
     pub fn anomaly_sweep(&self, run_id: &str) -> Result<bool> {
         let jobs = self.store.query(
             "SELECT job_id FROM jobs WHERE run_id = ?1 AND kind = 'explore' AND status NOT IN ('pending', 'running')
@@ -427,16 +421,15 @@ impl Kernel {
         Ok(waiting)
     }
 
-    /// 仕事の間に、判定器がセキュリティ要件の違反にあたる事象を観測していて、作業役がそれを候補として
-    /// 報告していなければ、核が候補を立てる。発見が「モデルが気づくかどうか」に依存しないようにするため。
-    ///
-    /// 立てるのは候補まで。確定には、ほかの候補と同じく検証(再現と対照条件)が要る。
+    /// If the oracle observed a violation of a security property during a job and the worker did not report it,
+    /// the kernel raises the candidate, so that findings do not depend on whether the model noticed.
+    /// Only a candidate is raised; confirming it needs verification like any other candidate.
     pub fn anomaly_candidates(&self, job_id: &str) -> Result<Vec<String>> {
         let Some(job) = self.store.query_one("SELECT run_id, kind, primary_asset_id FROM jobs WHERE job_id = ?1", &[&job_id])? else { return Ok(vec![]) };
         if job["kind"] != "explore" {
             return Ok(vec![]);
         }
-        // 作業役が自分で候補を出していれば、重ねて立てない。
+        // If the worker raised a candidate itself, do not raise another on top.
         if self.store.scalar_i64("SELECT COUNT(*) FROM candidates WHERE job_id = ?1", &[&job_id])? > 0 {
             return Ok(vec![]);
         }
@@ -448,7 +441,7 @@ impl Kernel {
         if watched.is_empty() {
             return Ok(vec![]);
         }
-        // 対象の状態を変えうる操作だけを見る。読むだけの操作は原因にならない。
+        // Only operations that can change the target's state are considered. Read-only operations cannot be the cause.
         let calls = self.store.query(
             "SELECT call_id, capability, args_json, result_json, record_ids_json, started_utc_ns, ended_utc_ns FROM calls
              WHERE job_id = ?1 AND decision = 'executed' AND effect NOT IN ('offline', 'passive') AND ended_utc_ns IS NOT NULL ORDER BY seq",
@@ -471,22 +464,22 @@ impl Kernel {
                 continue;
             }
             let ts = ev["ts_utc_ns"].as_i64().unwrap_or(0);
-            // 初期化の手順(電源の入れ直し)による再起動は、違反ではない。
+            // A reboot caused by the reset procedure (power cycling) is not a violation.
             if calls.iter().any(|c| is_reset(c) && window(c, ts)) {
                 continue;
             }
-            // 事象の直前の操作のうち、最後の初期化より後のもの。
+            // Of the operations just before the event, those after the last reset.
             let last_reset = calls.iter().rposition(|c| is_reset(c) && c["started_utc_ns"].as_i64().unwrap_or(i64::MAX) <= ts);
             let since: Vec<&Value> = calls.iter().skip(last_reset.map(|i| i + 1).unwrap_or(0)).filter(|c| c["started_utc_ns"].as_i64().unwrap_or(i64::MAX) <= ts).collect();
             let in_window: Vec<usize> = (0..since.len()).filter(|&i| window(since[i], ts)).collect();
-            // 応答が返らなかった操作があればそれを、なければ直前の操作を引き金とみなす。
+            // The trigger is the operation that got no reply, if any; otherwise the operation just before.
             let Some(trigger_idx) = in_window.iter().copied().find(|&i| silent(since[i])).or_else(|| in_window.last().copied()) else { continue };
             let trigger = since[trigger_idx];
             let step_of = |c: &Value, minimal: bool| match c["result"].get("minimal_repro").filter(|m| minimal && m.is_object()) {
                 Some(m) => m.clone(),
                 None => json!({"capability": c["capability"], "args": c["args"]}),
             };
-            // 引き金より前の操作は、対象の状態を作っている可能性がある。数が少なければ手順に含める。
+            // Operations before the trigger may have set up the target's state. If they are few, include them in the steps.
             let mut steps: Vec<Value> = if trigger_idx <= ANOMALY_MAX_STEPS - 1 { since[..trigger_idx].iter().map(|c| step_of(c, false)).collect() } else { vec![] };
             steps.push(step_of(trigger, true));
             let mut refs = vec![format!("call:{}", trigger["call_id"].as_str().unwrap_or(""))];
@@ -498,7 +491,7 @@ impl Kernel {
                     "candidate.submitted",
                     json!({
                         "candidate_id": candidate_id, "asset_id": root,
-                        "title": format!("判定器が {kind} を観測した({} の直後)", trigger["capability"].as_str().unwrap_or("")),
+                        "title": format!("the oracle observed {kind} (right after {})", trigger["capability"].as_str().unwrap_or("")),
                         "claim": format!("The oracle observed `{kind}` on {root} right after call {}. The worker did not report it; the kernel raised this candidate from the oracle observation.", trigger["call_id"].as_str().unwrap_or("")),
                         "security_property": property, "evidence_refs": refs,
                         "repro": {"steps": steps, "control_steps": [], "expected_predicate": {"event": kind, "within_ms": 3000}, "deterministic": true},
@@ -516,7 +509,7 @@ impl Kernel {
 
     // ---------- Context Builder ----------
 
-    /// 上限に収まるまで、古い項目から落とす。落とした数と原記録への参照を残し、情報損失を後から確かめられるようにする。
+    /// Drop the oldest items until the context fits the limit. The number dropped is kept, so the loss can be checked later.
     fn fit(&self, mut ctx: Value, lists: &[&str]) -> Value {
         let limit = self.cfg.context_tokens * CHARS_PER_TOKEN;
         let mut dropped = serde_json::Map::new();
@@ -524,10 +517,10 @@ impl Kernel {
             let size = ctx.to_string().chars().count();
             if size <= limit {
                 ctx["context"] = json!({"approx_tokens": size / CHARS_PER_TOKEN, "limit_tokens": self.cfg.context_tokens, "dropped": dropped,
-                    "note": "落とした項目は記録層に残っている。ID で参照できる"});
+                    "note": "dropped items remain in the record layer and can be referenced by ID"});
                 return ctx;
             }
-            // 優先度の低い一覧(後ろに書いたもの)から、古い項目を 1 つずつ落とす。
+            // Drop the oldest items one at a time, starting from the lowest-priority list (the ones written last).
             let mut removed = false;
             for key in lists.iter().rev() {
                 if let Some(arr) = ctx.get_mut(*key).and_then(|v| v.as_array_mut()) {
@@ -555,9 +548,9 @@ impl Kernel {
             .collect()
     }
 
-    /// 計画役に渡す文脈。探索グラフ・資産グラフ・記録層から、計画に要る部分だけを取り出す。
+    /// The context for the planner: only the parts of the two graphs and the record layer that planning needs.
     pub fn plan_context(&self, run_id: &str) -> Result<Value> {
-        let run = self.store.query_one("SELECT * FROM runs WHERE run_id = ?1", &[&run_id])?.ok_or_else(|| anyhow!("実行 {run_id} はない"))?;
+        let run = self.store.query_one("SELECT * FROM runs WHERE run_id = ?1", &[&run_id])?.ok_or_else(|| anyhow!("no such run: {run_id}"))?;
         let revision = self.store.revision()?;
         let round = self.store.scalar_i64("SELECT COUNT(*) FROM events WHERE run_id = ?1 AND kind = 'plan.accepted'", &[&run_id])?;
         let mut ctx = json!({
@@ -567,12 +560,11 @@ impl Kernel {
             "limits": {"max_jobs_per_plan": MAX_JOBS_PER_PLAN, "max_parallel": self.cfg.max_parallel, "job_time_ms": self.cfg.job_time_ms},
         });
         if !self.cfg.ablation.graph_state {
-            // 段階比較 A1: グラフによる状態管理なし。許可範囲にある対象だけを見せる。
+            // Ablation: no state management by graph. Only the targets in the scope are shown.
             ctx["assets"] = json!(self.scope.asset_ids().iter().map(|a| json!({"asset_id": a})).collect::<Vec<_>>());
             ctx["graph_state"] = json!(false);
             return Ok(self.fit(ctx, &[]));
         }
-        // 作業役が途中で残した覚え書き。仕事が失敗で終わっても、ここには残る。
         ctx["notes"] = json!(self.notes(run_id, None)?);
         ctx["assets"] = json!(self.store.query(
             "SELECT asset_id, asset_type, parent_asset_id, version, knowledge_state, provenance_json, evidence_refs_json FROM assets ORDER BY first_observed_utc_ns",
@@ -587,7 +579,7 @@ impl Kernel {
         ctx["jobs"] = json!(jobs
             .into_iter()
             .map(|mut j| {
-                // 仕事の結果の要約は作業役(モデル)が書いたもの。事実ではなく申告として渡す。
+                // A job's result summary was written by a model. It is passed as a claim, not as a fact.
                 j["result_summary"] = model_text(&j["result_summary"]);
                 j
             })
@@ -602,9 +594,9 @@ impl Kernel {
         Ok(self.fit(ctx, &["notes", "jobs", "job_edges", "candidates"]))
     }
 
-    /// 作業役に渡す文脈。仕事の対象資産とその近傍、未解決の依存、直近の結果、関連する過去の試行を優先する。
+    /// The context for a worker: the job's target asset and its neighbourhood, dependencies, and related past attempts.
     pub fn job_context(&self, job_id: &str) -> Result<Value> {
-        let job = self.store.query_one("SELECT * FROM jobs WHERE job_id = ?1", &[&job_id])?.ok_or_else(|| anyhow!("仕事 {job_id} はない"))?;
+        let job = self.store.query_one("SELECT * FROM jobs WHERE job_id = ?1", &[&job_id])?.ok_or_else(|| anyhow!("no such job: {job_id}"))?;
         let asset = job["primary_asset_id"].as_str().unwrap_or("");
         let root = asset.split('#').next().unwrap_or(asset);
         let run_id = job["run_id"].as_str().unwrap_or("");
@@ -649,9 +641,9 @@ impl Kernel {
         Ok(self.fit(ctx, &["notes", "neighbors", "dependencies", "past_attempts"]))
     }
 
-    /// 検証役に渡す文脈。作業役の申告は申告として渡し、根拠には記録層の呼び出しログと通信記録を渡す。
+    /// The context for a verifier. The worker's claim is passed as a claim; the evidence is the call log and the records.
     pub fn verify_context(&self, candidate_id: &str) -> Result<Value> {
-        let c = self.store.query_one("SELECT * FROM candidates WHERE candidate_id = ?1", &[&candidate_id])?.ok_or_else(|| anyhow!("候補 {candidate_id} はない"))?;
+        let c = self.store.query_one("SELECT * FROM candidates WHERE candidate_id = ?1", &[&candidate_id])?.ok_or_else(|| anyhow!("no such candidate: {candidate_id}"))?;
         let job_id = c["job_id"].as_str().unwrap_or("");
         let asset = c["asset_id"].as_str().unwrap_or("");
         let root = asset.split('#').next().unwrap_or(asset);
@@ -667,7 +659,7 @@ impl Kernel {
         let ctx = json!({
             "candidate": {
                 "candidate_id": candidate_id, "asset_id": asset, "evidence_refs": c["evidence_refs"],
-                // 作業役の申告。これ自体は根拠にしない。
+                // The worker's claim. It is not evidence by itself.
                 "claim": {"title": c["title"], "text": c["claim"], "security_property": c["security_property"], "suggested_repro": c["repro"],
                           "provenance": "worker_claim", "trust": "unverified"},
             },
@@ -675,7 +667,7 @@ impl Kernel {
             "reset_procedure_available": self.scope.reset_procedure(root).is_some(),
             "oracles": crate::oracle::load_configs(&self.cfg.oracles_path).unwrap_or_default().iter().filter(|o| o.asset == root).map(|o| json!({"id": o.id, "kind": o.kind})).collect::<Vec<_>>(),
             "verification_policy": {"deterministic_trials": self.cfg.deterministic_trials, "nondeterministic_trials": self.cfg.nondeterministic_trials, "pass_rate": self.cfg.pass_rate},
-            // 根拠: 記録層にある、この仕事の呼び出しログと通信記録、判定器の観測。
+            // Evidence: this job's call log and records in the record layer, and the oracle's observations.
             "call_log": calls, "records": records, "device_events": events,
         });
         Ok(self.fit(ctx, &["device_events", "call_log"]))

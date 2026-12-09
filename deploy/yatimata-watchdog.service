@@ -1,4 +1,4 @@
-# ウォッチドッグ。核から独立して動き、核が止まったら実機側の操作を止める。
+# Watchdog. Runs independently of the kernel and stops device-side operations if the kernel dies.
 [Unit]
 Description=Yatimata watchdog
 

@@ -1,8 +1,8 @@
-//! 許可範囲(scope.toml)と承認(approvals.toml)。
+//! Scope (scope.toml) and approvals (approvals.toml).
 //!
-//! どちらもオペレーターが書くファイルで、核は起動時に一度だけ読む。
-//! 実行中は変えず、どの capability からも読み書きできない(設計書 6.2、Arsenal 資料 p.10)。
-//! 許可範囲がなければ起動しない。既定で全許可にはしない。
+//! Both files are written by the operator, and the kernel reads them once at start.
+//! They do not change during a run and no capability can read or write them.
+//! Without a scope the kernel does not start. Nothing is allowed by default.
 
 use crate::effect::{DataClass, Effect};
 use crate::util;
@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::Path;
 
-// ---------- ファイルの形 ----------
+// ---------- File shapes ----------
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -27,40 +27,36 @@ struct ScopeFile {
     security_property: Vec<SecurityProperty>,
     #[serde(default)]
     reset_procedure: Vec<ResetProcedureFile>,
-    /// 画面に出す表示名(資産 ID → 名前)。強制には使わない。
+    /// Display names shown on screen (asset id -> name). Not used for enforcement.
     #[serde(default)]
     names: BTreeMap<String, String>,
-    /// モニター(受信した電波を画面で見続ける機能)で、対象のほかに見せてよいもの。
-    #[serde(default)]
-    monitor: MonitorFile,
-    /// 画面の見せ方。強制には使わない。
+    /// Accepted and ignored, so scope files that still carry it keep loading. The monitor's ranges are in
+    /// `config/monitor.toml`.
+    #[serde(default, rename = "monitor")]
+    _monitor: MonitorFile,
     #[serde(default)]
     screen: ScreenFile,
 }
 
-/// 画面(yatimata console)の見せ方。どれも表示だけで、強制には関わらない。
+/// Presentation on the screen (yatimata console). Display only; none of it affects enforcement.
 #[derive(Debug, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct ScreenFile {
-    /// 検査対象の列の見出し(対象がどれも 1 台の機器の面であるときの、その機器の名前)。
+    /// Heading of the target column (the device's name, when every target is a surface of one device).
     #[serde(default)]
     subject: Option<String>,
-    /// まだ扱っていない面。灰色の枠で名前だけ出す。
+    /// Surfaces not handled yet. Shown as grey boxes with just the name.
     #[serde(default)]
     later: Vec<String>,
 }
 
-/// モニターの許可。どちらも既定では許さない。
-/// 許しても受信だけで、残すのは一覧(識別子・名前・強さ)だけ。フレームの中身は保存しない。
 #[derive(Debug, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct MonitorFile {
-    /// 許可したチャンネルで、周辺の AP(許可範囲に無いものを含む)のビーコンから一覧を作る。
-    #[serde(default)]
-    wifi_survey: bool,
-    /// 受信してよい周波数の範囲に入っている BLE の広告チャンネルで、広告パケットを読む。
-    #[serde(default)]
-    ble_adv: bool,
+    #[serde(default, rename = "wifi_survey")]
+    _wifi_survey: bool,
+    #[serde(default, rename = "ble_adv")]
+    _ble_adv: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -72,8 +68,8 @@ struct ResetProcedureFile {
     args: BTreeMap<String, toml::Value>,
 }
 
-/// 実機を初期状態に戻す手順(設計書 5.1、8.2)。探索と検証の間、再現の各試行の前に使う。
-/// 手順のない資産は初期状態を復元できないので、独立した再現は成立しない。
+/// Procedure that returns a device to its initial state, used between exploration and verification and before each
+/// reproduction trial. An asset without one cannot be restored, so independent reproduction is not possible for it.
 #[derive(Debug, Clone)]
 pub struct ResetProcedure {
     pub asset: String,
@@ -88,10 +84,10 @@ struct TargetsFile {
     bssid: Vec<String>,
     #[serde(default)]
     mac: Vec<String>,
-    /// 模擬ターゲットなど、実験室内の対象の ID。
+    /// IDs of targets in the lab, such as the mock target.
     #[serde(default)]
     lab: Vec<String>,
-    /// 診断してよい BLE 機器の、広告に出るアドレス。
+    /// Advertised addresses of BLE devices that may be examined.
     #[serde(default)]
     ble: Vec<String>,
 }
@@ -103,7 +99,7 @@ struct RadioFile {
     band: Option<String>,
     #[serde(default)]
     channels: Vec<u32>,
-    /// SDR で受信してよい周波数範囲(MHz、[下限, 上限])。
+    /// Frequency ranges the SDR may receive (MHz, [low, high]).
     #[serde(default)]
     sdr_rx_mhz: Vec<[f64; 2]>,
 }
@@ -114,7 +110,7 @@ struct LimitsFile {
     max_effect: String,
     run_time: String,
     capture_size: String,
-    /// 1 回の操作の上限時間。
+    /// Time limit for a single operation.
     op_time: String,
 }
 
@@ -125,28 +121,26 @@ struct DataFile {
     default_class: Option<String>,
 }
 
-/// 事前に定義したセキュリティ要件(設計書 8.2)。
-/// 発見の確定には、ここに登録された要件への違反が必要になる。
+/// A security requirement defined in advance. Confirming a finding requires a violation of one registered here.
 #[derive(Debug, Clone, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SecurityProperty {
     pub id: String,
     pub asset: String,
     pub description: String,
-    /// 違反として数える観測イベント(例: "reboot" "hang")。
+    /// Observed events that count as violations (e.g. "reboot", "hang").
     pub violated_by: Vec<String>,
 }
 
-// ---------- 読み込んだ後の形 ----------
+// ---------- After loading ----------
 
 #[derive(Debug, Clone)]
 pub struct Scope {
-    /// ファイルの SHA-256。policy_version として記録に残す。
+    /// SHA-256 of the file. Recorded as policy_version.
     pub sha256: String,
     pub bssid: Vec<String>,
     pub mac: Vec<String>,
     pub lab: Vec<String>,
-    /// 診断してよい BLE 機器の、広告に出るアドレス。
     pub ble: Vec<String>,
     pub band: Option<String>,
     pub channels: Vec<u32>,
@@ -158,19 +152,15 @@ pub struct Scope {
     pub default_class: DataClass,
     pub security_properties: Vec<SecurityProperty>,
     pub reset_procedures: Vec<ResetProcedure>,
-    /// 画面に出す表示名(資産 ID → 名前)。
+    /// Display names shown on screen (asset id -> name).
     pub names: BTreeMap<String, String>,
-    /// 画面の、検査対象の列の見出し。
+    /// Heading of the target column on screen.
     pub screen_subject: Option<String>,
-    /// 画面に灰色で出す、まだ扱っていない面の名前。
+    /// Names of surfaces not handled yet, shown in grey on screen.
     pub screen_later: Vec<String>,
-    /// モニターで周辺の AP の一覧を出してよいか。
-    pub monitor_wifi_survey: bool,
-    /// モニターで BLE の広告を読んでよいか。
-    pub monitor_ble_adv: bool,
 }
 
-/// 2.4GHz / 5GHz のチャンネル番号を中心周波数(MHz)にする。
+/// Convert a 2.4 GHz / 5 GHz channel number into its center frequency (MHz).
 pub fn wifi_channel_mhz(ch: u32) -> Option<u32> {
     match ch {
         1..=13 => Some(2407 + ch * 5),
@@ -182,16 +172,16 @@ pub fn wifi_channel_mhz(ch: u32) -> Option<u32> {
 
 impl Scope {
     pub fn load(path: &Path) -> Result<Scope> {
-        let raw = std::fs::read(path).with_context(|| format!("許可範囲が読めない: {}", path.display()))?;
-        let text = std::str::from_utf8(&raw).context("許可範囲が UTF-8 でない")?;
+        let raw = std::fs::read(path).with_context(|| format!("cannot read the scope: {}", path.display()))?;
+        let text = std::str::from_utf8(&raw).context("the scope is not UTF-8")?;
         Self::parse(text)
     }
 
     pub fn parse(text: &str) -> Result<Scope> {
-        let f: ScopeFile = toml::from_str(text).context("許可範囲の書式が不正")?;
+        let f: ScopeFile = toml::from_str(text).context("malformed scope")?;
         let norm = |list: &[String], what: &str| -> Result<Vec<String>> {
             list.iter()
-                .map(|m| util::normalize_mac(m).ok_or_else(|| anyhow!("{what} の値が MAC アドレスでない: {m:?}")))
+                .map(|m| util::normalize_mac(m).ok_or_else(|| anyhow!("a value in {what} is not a MAC address: {m:?}")))
                 .collect()
         };
         let bssid = norm(&f.targets.bssid, "targets.bssid")?;
@@ -199,16 +189,16 @@ impl Scope {
         let ble = norm(&f.targets.ble, "targets.ble")?;
         for id in &f.targets.lab {
             if !is_plain_id(id) {
-                bail!("targets.lab の ID に使えない文字がある: {id:?}");
+                bail!("an id in targets.lab contains characters that are not allowed: {id:?}");
             }
         }
-        // 対象が無くても、受信してよい周波数の範囲があれば、その範囲の受信だけを許す設定として通す。
+        // Without targets, a scope with allowed receive ranges still passes: it permits receiving in those ranges only.
         if bssid.is_empty() && mac.is_empty() && ble.is_empty() && f.targets.lab.is_empty() && f.radio.sdr_rx_mhz.is_empty() {
-            bail!("許可範囲に対象も、受信してよい周波数の範囲も 1 つもない(既定で全許可にはしない)");
+            bail!("the scope has neither a target nor an allowed receive range (nothing is allowed by default)");
         }
         for ch in &f.radio.channels {
             if wifi_channel_mhz(*ch).is_none() {
-                bail!("radio.channels に扱えないチャンネルがある: {ch}");
+                bail!("radio.channels contains an unsupported channel: {ch}");
             }
         }
         if let Some(band) = &f.radio.band {
@@ -216,28 +206,28 @@ impl Scope {
                 let ok = match band.as_str() {
                     "2.4GHz" => (1..=14).contains(ch),
                     "5GHz" => (32..=177).contains(ch),
-                    other => bail!("radio.band は \"2.4GHz\" か \"5GHz\": {other:?}"),
+                    other => bail!("radio.band must be \"2.4GHz\" or \"5GHz\": {other:?}"),
                 };
                 if !ok {
-                    bail!("チャンネル {ch} は radio.band = {band:?} の外");
+                    bail!("channel {ch} is outside radio.band = {band:?}");
                 }
             }
         }
         let mut sdr = Vec::new();
         for r in &f.radio.sdr_rx_mhz {
             if !(r[0].is_finite() && r[1].is_finite()) || r[0] <= 0.0 || r[1] <= r[0] {
-                bail!("radio.sdr_rx_mhz の範囲が不正: {r:?}");
+                bail!("invalid range in radio.sdr_rx_mhz: {r:?}");
             }
             sdr.push((r[0], r[1]));
         }
         let max_effect = Effect::parse(&f.limits.max_effect)
-            .ok_or_else(|| anyhow!("limits.max_effect が不正: {:?}", f.limits.max_effect))?;
+            .ok_or_else(|| anyhow!("invalid limits.max_effect: {:?}", f.limits.max_effect))?;
         if max_effect == Effect::Destructive {
-            bail!("limits.max_effect に destructive は指定できない(原則禁止)");
+            bail!("limits.max_effect may not be destructive (forbidden on principle)");
         }
         let default_class = match &f.data.default_class {
             None => DataClass::Restricted,
-            Some(s) => DataClass::parse(s).ok_or_else(|| anyhow!("data.default_class が不正: {s:?}"))?,
+            Some(s) => DataClass::parse(s).ok_or_else(|| anyhow!("invalid data.default_class: {s:?}"))?,
         };
         let scope = Scope {
             sha256: util::sha256_hex(text.as_bytes()),
@@ -262,42 +252,40 @@ impl Scope {
             names: f.names,
             screen_subject: f.screen.subject,
             screen_later: f.screen.later,
-            monitor_wifi_survey: f.monitor.wifi_survey,
-            monitor_ble_adv: f.monitor.ble_adv,
         };
         let assets = scope.asset_ids();
         for (asset, name) in &scope.names {
             if !assets.contains(asset) {
-                bail!("names の {asset:?} が許可範囲にない(使える ID: {assets:?})");
+                bail!("{asset:?} in names is not in the scope (usable ids: {assets:?})");
             }
             if name.trim().is_empty() || name.chars().count() > 40 || name.chars().any(char::is_control) {
-                bail!("names の {asset:?} の表示名は 1〜40 文字にすること");
+                bail!("the display name of {asset:?} in names must be 1-40 characters");
             }
         }
         let plain = |s: &str, max: usize| !s.trim().is_empty() && s.chars().count() <= max && !s.chars().any(char::is_control);
         if scope.screen_subject.as_deref().map(|s| !plain(s, 40)).unwrap_or(false) {
-            bail!("screen.subject は 1〜40 文字にすること");
+            bail!("screen.subject must be 1-40 characters");
         }
         if scope.screen_later.len() > 4 || scope.screen_later.iter().any(|s| !plain(s, 24)) {
-            bail!("screen.later は 4 件まで、それぞれ 1〜24 文字にすること");
+            bail!("screen.later may have at most 4 entries of 1-24 characters each");
         }
         for r in &scope.reset_procedures {
             if !assets.contains(&r.asset) {
-                bail!("reset_procedure の asset {:?} が許可範囲にない", r.asset);
+                bail!("the asset {:?} of a reset_procedure is not in the scope", r.asset);
             }
         }
         for p in &scope.security_properties {
             if !assets.contains(&p.asset) {
-                bail!("security_property {:?} の asset {:?} が許可範囲にない", p.id, p.asset);
+                bail!("the asset {:?} of security_property {:?} is not in the scope", p.asset, p.id);
             }
             if p.violated_by.is_empty() {
-                bail!("security_property {:?} に violated_by がない", p.id);
+                bail!("security_property {:?} has no violated_by", p.id);
             }
         }
         Ok(scope)
     }
 
-    /// 許可範囲から決まる資産 ID の一覧。資産グラフの最初のノードになる。
+    /// The asset ids that follow from the scope. They become the first nodes of the asset graph.
     pub fn asset_ids(&self) -> Vec<String> {
         let mut v = Vec::new();
         v.extend(self.bssid.iter().map(|b| format!("wifi:{b}")));
@@ -323,8 +311,7 @@ impl Scope {
         }
     }
 
-    /// 周波数範囲 [lo, hi](MHz)を丸ごと含む受信許可範囲の資産 ID。
-    /// 周波数の範囲(MHz)が、受信してよい範囲のどれかに収まっているか。
+    /// Whether a frequency range (MHz) fits inside one of the allowed receive ranges.
     pub fn rf_allows(&self, lo_mhz: f64, hi_mhz: f64) -> bool {
         self.sdr_rx_mhz.iter().any(|(a, b)| lo_mhz >= *a && hi_mhz <= *b)
     }
@@ -336,8 +323,7 @@ impl Scope {
             .map(|(a, b)| rf_asset_id(*a, *b))
     }
 
-    /// 拒否の応答に付ける「許されている範囲の要約」(Arsenal 資料 p.12)。
-    /// モデルが当て推量せずに計画を立て直せるようにする。
+    /// Summary of what is allowed, attached to refusals so the model can re-plan without guessing.
     pub fn allowed_summary(&self) -> Value {
         json!({
             "bssid": self.bssid,
@@ -365,12 +351,12 @@ pub fn rf_asset_id(lo: f64, hi: f64) -> String {
     format!("rf:{lo}-{hi}MHz")
 }
 
-/// 英数字と `-` `_` `.` だけの短い ID か。パスやコマンドに混ざっても害がない形に限る。
+/// Whether this is a short id of alphanumerics and `-` `_` `.` only: a form that is harmless in paths and commands.
 pub fn is_plain_id(s: &str) -> bool {
     !s.is_empty() && s.len() <= 64 && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
-// ---------- 承認 ----------
+// ---------- Approvals ----------
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -389,13 +375,13 @@ struct ApprovalFile {
     expires: String,
     usage_limit: u32,
     approved_by: String,
-    /// 引数の完全一致(正規化した JSON の SHA-256)。
+    /// Exact match of the arguments (SHA-256 of the normalized JSON).
     #[serde(default)]
     args_sha256: Option<String>,
-    /// 引数の部分一致。ここに書いたキーは同じ値でなければならない。
+    /// Partial match of the arguments. Keys written here must have the same value.
     #[serde(default)]
     args_match: Option<BTreeMap<String, toml::Value>>,
-    /// 引数を問わない。操作と対象だけに束縛する。明示したときだけ有効。
+    /// Any arguments. Binds only the operation and the target. Valid only when stated explicitly.
     #[serde(default)]
     args_any: bool,
 }
@@ -407,7 +393,7 @@ pub enum ArgsBinding {
     Any,
 }
 
-/// 人間による事前承認。具体的な操作・対象・引数・期限に束縛し、転用できない(設計書 6.2)。
+/// Prior approval by a human. Bound to a specific operation, target, arguments and expiry; it cannot be reused elsewhere.
 #[derive(Debug, Clone)]
 pub struct Approval {
     pub id: String,
@@ -426,7 +412,7 @@ pub struct Approvals {
     pub list: Vec<Approval>,
 }
 
-/// 引数を正規化した JSON 文字列。serde_json の Map はキー順に並ぶので、表記ゆれが出ない。
+/// The arguments as a normalized JSON string. serde_json's Map is ordered by key, so key order does not matter.
 pub fn canonical_args(args: &Value) -> String {
     serde_json::to_string(args).unwrap_or_default()
 }
@@ -440,33 +426,33 @@ impl Approvals {
         if !path.exists() {
             return Ok(Approvals { sha256: util::sha256_hex(b""), list: vec![] });
         }
-        let text = std::fs::read_to_string(path).with_context(|| format!("承認ファイルが読めない: {}", path.display()))?;
+        let text = std::fs::read_to_string(path).with_context(|| format!("cannot read the approvals file: {}", path.display()))?;
         Self::parse(&text)
     }
 
     pub fn parse(text: &str) -> Result<Approvals> {
-        let f: ApprovalsFile = toml::from_str(text).context("承認ファイルの書式が不正")?;
+        let f: ApprovalsFile = toml::from_str(text).context("malformed approvals file")?;
         let mut list = Vec::new();
         for a in f.approval {
             if !is_plain_id(&a.id) {
-                bail!("承認 ID に使えない文字がある: {:?}", a.id);
+                bail!("approval id contains characters that are not allowed: {:?}", a.id);
             }
             if list.iter().any(|x: &Approval| x.id == a.id) {
-                bail!("承認 ID が重複している: {:?}", a.id);
+                bail!("duplicate approval id: {:?}", a.id);
             }
-            let effect = Effect::parse(&a.effect).ok_or_else(|| anyhow!("承認 {} の effect が不正", a.id))?;
+            let effect = Effect::parse(&a.effect).ok_or_else(|| anyhow!("invalid effect in approval {}", a.id))?;
             if effect == Effect::Destructive {
-                bail!("承認 {}: destructive は承認できない(原則禁止)", a.id);
+                bail!("approval {}: destructive cannot be approved (forbidden on principle)", a.id);
             }
             if a.usage_limit == 0 {
-                bail!("承認 {}: usage_limit は 1 以上", a.id);
+                bail!("approval {}: usage_limit must be at least 1", a.id);
             }
             if a.approved_by.trim().is_empty() {
-                bail!("承認 {}: approved_by が空", a.id);
+                bail!("approval {}: approved_by is empty", a.id);
             }
             let bindings = a.args_sha256.is_some() as u8 + a.args_match.is_some() as u8 + a.args_any as u8;
             if bindings != 1 {
-                bail!("承認 {}: args_sha256 / args_match / args_any のうち 1 つだけを指定する", a.id);
+                bail!("approval {}: specify exactly one of args_sha256 / args_match / args_any", a.id);
             }
             let args = if let Some(h) = a.args_sha256 {
                 ArgsBinding::Exact(h.to_ascii_lowercase())
@@ -479,16 +465,16 @@ impl Approvals {
             } else {
                 ArgsBinding::Any
             };
-            // 永続書き込みは個別承認。引数まで完全一致する承認だけを認める。
+            // Persistent writes need individual approval: only approvals matching the arguments exactly count.
             if effect == Effect::PersistentWrite && !matches!(args, ArgsBinding::Exact(_)) {
-                bail!("承認 {}: persistent_write は args_sha256 による個別承認が必要", a.id);
+                bail!("approval {}: persistent_write needs an individual approval through args_sha256", a.id);
             }
             list.push(Approval {
                 id: a.id.clone(),
                 operation: a.operation,
                 asset: a.asset,
                 effect,
-                expires_utc_ns: util::parse_rfc3339(&a.expires).with_context(|| format!("承認 {} の expires", a.id))?,
+                expires_utc_ns: util::parse_rfc3339(&a.expires).with_context(|| format!("expires of approval {}", a.id))?,
                 usage_limit: a.usage_limit,
                 approved_by: a.approved_by,
                 args,
@@ -497,7 +483,7 @@ impl Approvals {
         Ok(Approvals { sha256: util::sha256_hex(text.as_bytes()), list })
     }
 
-    /// この呼び出しに当てはまる承認を探す。`used` は承認 ID ごとの使用済み回数を返す関数。
+    /// Find an approval that applies to this call. `used` returns how often each approval id has been used.
     pub fn find(
         &self,
         operation: &str,
@@ -515,7 +501,7 @@ impl Approvals {
             if now_utc_ns >= a.expires_utc_ns || used(&a.id) >= a.usage_limit {
                 return false;
             }
-            // 永続書き込みは、引数が完全一致する承認でなければ通さない。
+            // Persistent writes pass only with an approval whose arguments match exactly.
             if effect == Effect::PersistentWrite && !matches!(a.args, ArgsBinding::Exact(_)) {
                 return false;
             }
@@ -551,7 +537,7 @@ op_time = "60s"
 [[security_property]]
 id = "sp-availability"
 asset = "lab:mock-dut-1"
-description = "認証前の入力で機器が再起動してはならない"
+description = "pre-authentication input must not reboot the device"
 violated_by = ["reboot"]
 "#;
 
@@ -572,11 +558,11 @@ violated_by = ["reboot"]
     #[test]
     fn refuses_empty_or_unsafe_scope() {
         let empty = "[targets]\n[limits]\nmax_effect=\"passive\"\nrun_time=\"1m\"\ncapture_size=\"1MB\"\nop_time=\"1s\"\n";
-        assert!(Scope::parse(empty).is_err(), "対象なしは起動しない");
+        assert!(Scope::parse(empty).is_err(), "no targets: does not start");
         let destructive = SAMPLE.replace("\"modify\"", "\"destructive\"");
         assert!(Scope::parse(&destructive).is_err());
         let unknown_key = SAMPLE.replace("[radio]", "[radio]\nallow_all = true");
-        assert!(Scope::parse(&unknown_key).is_err(), "知らないキーは受け付けない");
+        assert!(Scope::parse(&unknown_key).is_err(), "unknown keys are not accepted");
         let out_of_band = SAMPLE.replace("[1, 6, 11]", "[1, 36]");
         assert!(Scope::parse(&out_of_band).is_err());
     }
@@ -601,14 +587,14 @@ args_match = { target = "mock-dut-1" }
         let none = |_: &str| 0u32;
         let args = json!({"target": "mock-dut-1", "data_hex": "00"});
         assert!(a.find("lab.send", "lab:mock-dut-1", Effect::Modify, &args, now, &none).is_some());
-        // 別の操作・別の対象・別の引数には転用できない
+        // cannot be reused for another operation, target or arguments
         assert!(a.find("lab.reset", "lab:mock-dut-1", Effect::Modify, &args, now, &none).is_none());
         assert!(a.find("lab.send", "lab:other", Effect::Modify, &args, now, &none).is_none());
         let other = json!({"target": "mock-dut-2", "data_hex": "00"});
         assert!(a.find("lab.send", "lab:mock-dut-1", Effect::Modify, &other, now, &none).is_none());
-        // 承認より強いラベルには使えない
+        // cannot be used for a stronger label than approved
         assert!(a.find("lab.send", "lab:mock-dut-1", Effect::PersistentWrite, &args, now, &none).is_none());
-        // 期限切れ・使用回数の上限
+        // expiry and usage limit
         let late = util::parse_rfc3339("2031-01-01T00:00:00Z").unwrap();
         assert!(a.find("lab.send", "lab:mock-dut-1", Effect::Modify, &args, late, &none).is_none());
         let spent = |_: &str| 2u32;
@@ -622,10 +608,10 @@ args_match = { target = "mock-dut-1" }
                 "[[approval]]\nid=\"a\"\noperation=\"x\"\nasset=\"lab:t\"\neffect=\"{effect}\"\nexpires=\"2030-01-01T00:00:00Z\"\nusage_limit=1\napproved_by=\"op\"\n{extra}\n"
             )
         };
-        assert!(Approvals::parse(&base("", "modify")).is_err(), "引数の束縛なしは不可");
+        assert!(Approvals::parse(&base("", "modify")).is_err(), "must bind the arguments");
         assert!(Approvals::parse(&base("args_any = true", "modify")).is_ok());
         assert!(Approvals::parse(&base("args_any = true", "destructive")).is_err());
-        assert!(Approvals::parse(&base("args_any = true", "persistent_write")).is_err(), "永続書き込みは個別承認");
+        assert!(Approvals::parse(&base("args_any = true", "persistent_write")).is_err(), "persistent writes need individual approval");
         assert!(Approvals::parse(&base("args_sha256 = \"00\"", "persistent_write")).is_ok());
     }
 

@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="ja">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -8,62 +8,58 @@
 <meta name="yatimata-demo" content="__DEMO__">
 <title>Yatimata Console</title>
 <link rel="icon" type="image/png" href="favicon.png">
-<!-- 書体はなくても動きます。オフラインでは端末の書体で表示されます。 -->
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=Noto+Sans+JP:wght@400;500;700&amp;family=JetBrains+Mono:wght@400&amp;display=swap">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
 <div id="stage">
 
-<!-- 上の帯 -->
 <div class="abs" id="band">
-  <a id="home" href="../../" title="プロジェクトの一覧へ"><img id="logo" src="logo.svg" alt="Yatimata" width="162" height="24"></a>
+  <a id="home" href="../../" title="Dashboard"><img id="logo" src="logo.svg" alt="Yatimata" width="162" height="24"></a>
   <span class="mono muted" id="runId"></span>
-  <span class="tag" id="runStatus"></span>
-  <span class="tag" id="ceiling"></span>
   <span class="tag" id="projTag" hidden></span>
-  <a class="tag" id="monitorLink" href="../../monitor" title="受信した電波を見る(スペクトラム、Wi-Fi の AP、BLE の広告)">モニター</a>
-  <a class="tag" id="setupLink" href="setup" hidden>はじめに</a>
+  <span class="tag" id="ceiling" title="The most this project is allowed to do"></span>
+  <a class="tag" id="setupLink" href="setup" title="Project settings"><svg class="ico" aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>Settings</a>
   <span class="grow"></span>
   <span class="mono" id="clock"></span>
-  <button type="button" class="stop-all" id="stopAll" disabled>すべて停止</button>
+  <button type="button" class="stop-all" id="stopAll" disabled>Stop all</button>
 </div>
 <div class="abs muted" id="notice" role="status"></div>
-<button type="button" class="abs" id="chatToggle" aria-controls="chat" aria-expanded="false">聞く</button>
+<button type="button" class="abs" id="chatToggle" aria-controls="chat" aria-expanded="false">Ask</button>
 
-<!-- 左: Yatimata が動いている機械と、その口 -->
 <div class="abs panel host" id="hostPanel"></div>
 <div class="abs h2" id="hostName"></div>
-<div class="abs muted" id="hostCounts">実行 <span id="nPass">0</span><span id="jobLine"></span></div>
+<div class="abs muted" id="hostCounts">Calls <span id="nPass">0</span><span id="jobLine"></span></div>
 <div class="abs" id="ifs"></div>
 
-<!-- 中央: 検査対象と、Pi へ向かう線 -->
 <svg class="abs" id="wires" aria-hidden="true"></svg>
 <div class="abs" id="targets"></div>
 <div class="abs" id="ports"></div>
 
-<!-- 右: 発見 -->
 <div class="abs panel" id="findPanel"></div>
-<div class="abs h2" id="findHead">発見 <span id="nFindings">0</span></div>
+<div class="abs h2" id="findHead">Findings <span id="nFindings">0</span></div>
 <div class="abs" id="findings"></div>
 
-<!-- 下: 時系列 -->
+
+<div class="abs panel" id="nowPanel"><div class="ptitle" id="nowTitle"></div><div id="nowList"></div></div>
+<div class="abs panel" id="quotaPanel"><div class="ptitle">Usage</div><div id="quota"></div></div>
+
 <div class="abs panel" id="timePanel"></div>
-<div class="abs" id="filter"><button type="button" id="clear" aria-label="絞り込みを解除"><span id="filterLabel"></span><span class="muted" aria-hidden="true">×</span></button><span class="muted" id="filterCounts"></span></div>
+<div class="abs" id="filter"><button type="button" id="clear" aria-label="Clear filter"><span id="filterLabel"></span><span class="muted" aria-hidden="true">×</span></button><span class="muted" id="filterCounts"></span></div>
 <div class="abs" id="cols"></div>
 <div class="abs" id="segs"></div>
 <div class="abs axis" id="axisStart"></div>
 <div class="abs axis" id="axisScale"></div>
 <div class="abs axis" id="axisEnd"></div>
 
-<!-- 右端: アシスタント -->
 <div class="abs" id="chat">
-<div class="head"><span>アシスタント</span><button type="button" id="chatClose" aria-label="アシスタントを閉じる">×</button></div>
+<div class="head"><span>Assistant</span><button type="button" id="chatClose" aria-label="Close assistant">×</button></div>
 <div id="msgs" aria-live="polite"></div>
-<form id="ask"><input type="text" id="draft" aria-label="アシスタントに聞く" placeholder="聞く" autocomplete="off" maxlength="400"><button type="submit" aria-label="送信"><svg aria-hidden="true" width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="#000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 16 L10 4 M5 9 L10 4 L15 9"/></svg></button></form>
+<form id="ask"><input type="text" id="draft" aria-label="Ask the assistant" placeholder="Ask" autocomplete="off" maxlength="400"><button type="submit" aria-label="Send"><svg aria-hidden="true" width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="#000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 16 L10 4 M5 9 L10 4 L15 9"/></svg></button></form>
 </div>
 
 </div>
+<script src="i18n.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

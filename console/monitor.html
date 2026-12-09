@@ -1,45 +1,44 @@
 <!doctype html>
-<html lang="ja">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="yatimata-token" content="__TOKEN__">
-<title>Yatimata モニター</title>
+<title>Yatimata Monitor</title>
 <link rel="icon" type="image/png" href="favicon.png">
-<!-- 書体はなくても動きます。オフラインでは端末の書体で表示されます。 -->
+<!-- Fonts are optional; offline, the system fonts are used. -->
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=Noto+Sans+JP:wght@400;500;700&amp;family=JetBrains+Mono:wght@400&amp;display=swap">
 <link rel="stylesheet" href="monitor.css">
+<link rel="stylesheet" href="assist.css">
 </head>
-<body>
+<body data-page="monitor">
 <header>
-  <a href="./" title="プロジェクトの一覧へ"><img id="logo" src="logo.svg" alt="Yatimata" width="162" height="24"></a>
-  <span class="title">モニター</span>
-  <span class="tag" id="proj"></span>
-  <span class="tag" id="state"></span>
+  <a href="./" title="Dashboard"><img id="logo" src="logo.svg" alt="Yatimata" width="162" height="24"></a>
+  <span class="title"><svg class="ico" aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12h4l3-8 4 16 3-8h6"/></svg>Monitor</span>
   <span class="grow"></span>
-  <button type="button" class="btn" id="toggle" disabled>受信を始める</button>
-  <a class="btn ghost" href="./">一覧</a>
+  <button type="button" class="btn" id="toggle" disabled>Start</button>
+  <a class="btn ghost" href="./">Dashboard</a>
 </header>
 <p id="notice" class="note" role="status"></p>
-<section id="sources" aria-label="受信の状態"></section>
+<section id="sources" aria-label="Receivers"></section>
 
 <section class="panel" aria-labelledby="specTitle">
-  <div class="head"><h2 id="specTitle">スペクトラム</h2><span class="meta" id="specMeta"></span></div>
-  <div id="specWrap"><canvas id="spec" role="img" aria-label="受信してよい範囲の電力分布と、その時間変化"></canvas></div>
-  <p class="legend" id="specLegend"></p>
+  <div class="head"><h2 id="specTitle">Spectrum</h2><span class="meta" id="specMeta"></span></div>
+  <div id="specWrap"><canvas id="spec" role="img" aria-label="Power across the allowed range, latest sweep and history"></canvas></div>
 </section>
 
 <div id="lists">
   <section class="panel" aria-labelledby="apTitle">
-    <div class="head"><h2 id="apTitle">Wi-Fi の AP</h2><span class="meta" id="apMeta"></span></div>
+    <div class="head"><h2 id="apTitle">Wi-Fi APs</h2><span class="meta" id="apMeta"></span></div>
     <div class="scroll"><table id="aps"></table></div>
   </section>
   <section class="panel" aria-labelledby="bleTitle">
-    <div class="head"><h2 id="bleTitle">BLE の広告</h2><span class="meta" id="bleMeta"></span></div>
+    <div class="head"><h2 id="bleTitle">BLE advertisers</h2><span class="meta" id="bleMeta"></span></div>
     <div class="scroll"><table id="ble"></table></div>
   </section>
 </div>
-<p class="note foot">受信だけです。電波もパケットも送りません。一覧は核のメモリにだけあり、止めると消えます。フレームの中身は保存せず、モデルにも渡しません。</p>
+<script src="i18n.js"></script>
 <script src="monitor.js"></script>
+<script src="assist.js"></script>
 </body>
 </html>

@@ -1,8 +1,7 @@
-//! HackRF One(受信専用)。
+//! HackRF One (receive-only).
 //!
-//! `sdr.sweep` と `sdr.capture` は、許可範囲にある周波数帯だけを受信する。
-//! このドライバは送信用のオプション(`hackrf_transfer -t` など)を一切組み立てない。
-//! 送信は「送信」ラベルの別の capability として、承認ゲートの下に足すことになる。
+//! `sdr.sweep` and `sdr.capture` receive only frequency ranges that are in the scope.
+//! This driver never builds transmit options (`hackrf_transfer -t` and the like).
 
 use super::proc::{self, ToolRun};
 use super::{cfg_str, Device};
@@ -22,7 +21,7 @@ pub const KIND: &str = "hackrf";
 
 pub struct HackRf {
     id: String,
-    /// 想定するシリアル番号。複数台あるときの取り違えを防ぐ。
+    /// Expected serial number. Prevents mix-ups when several boards are attached.
     serial: Option<String>,
     scratch: PathBuf,
 }
@@ -31,7 +30,7 @@ pub fn build(id: &str, cfg: &toml::Table, base: &Path) -> Result<Arc<dyn Device>
     let serial = cfg_str(cfg, "serial").map(str::to_string);
     if let Some(s) = &serial {
         if s.is_empty() || !s.chars().all(|c| c.is_ascii_hexdigit()) {
-            bail!("serial は 16 進数");
+            bail!("serial must be hexadecimal");
         }
     }
     Ok(Arc::new(HackRf { id: id.to_string(), serial, scratch: base.join("run").join("scratch") }))
@@ -46,7 +45,7 @@ impl HackRf {
     }
 }
 
-/// `hackrf_info` の出力から (シリアル番号, ファームウェア, 基板名) を読む。
+/// Read (serial number, firmware, board name) from the output of `hackrf_info`.
 pub fn parse_hackrf_info(out: &str) -> Vec<(String, String, String)> {
     let mut found = Vec::new();
     let (mut serial, mut fw, mut board) = (String::new(), String::new(), String::new());
@@ -82,13 +81,13 @@ impl Device for HackRf {
         let res = proc::run_quick("hackrf_info", &[], &self.id, &self.scratch)?;
         let boards = parse_hackrf_info(&res.stdout);
         if boards.is_empty() {
-            bail!("HackRF が見つからない: {}", res.stderr.trim().lines().last().unwrap_or(res.stdout.trim()));
+            bail!("no HackRF found: {}", res.stderr.trim().lines().last().unwrap_or(res.stdout.trim()));
         }
         let hit = match &self.serial {
             Some(want) => boards
                 .iter()
                 .find(|(s, _, _)| s.trim_start_matches('0') == want.trim_start_matches('0'))
-                .ok_or_else(|| anyhow!("シリアル番号 {want} の HackRF が見つからない(見つかったのは {:?})", boards.iter().map(|b| &b.0).collect::<Vec<_>>()))?,
+                .ok_or_else(|| anyhow!("no HackRF with serial number {want} (found {:?})", boards.iter().map(|b| &b.0).collect::<Vec<_>>()))?,
             None => &boards[0],
         };
         Ok(json!({"serial": hit.0, "firmware": hit.1, "board": hit.2, "boards_found": boards.len()}))
@@ -109,12 +108,16 @@ impl Device for HackRf {
     fn as_any(&self) -> &dyn Any {
         self
     }
+    fn shared_lock_key(&self) -> Option<String> {
+        // Without a configured serial number, treat "the HackRF on this machine" as a single device.
+        Some(format!("hackrf-{}", self.serial.as_deref().map(|s| s.trim_start_matches('0')).filter(|s| !s.is_empty()).unwrap_or("any")))
+    }
 }
 
 fn gain_fields() -> [Field; 2] {
     [
-        Field::opt("lna_gain_db", Ty::Int { min: 0, max: 40 }, "LNA(IF)ゲイン。8 dB 刻み。省略時は 16"),
-        Field::opt("vga_gain_db", Ty::Int { min: 0, max: 62 }, "VGA(ベースバンド)ゲイン。2 dB 刻み。省略時は 20"),
+        Field::opt("lna_gain_db", Ty::Int { min: 0, max: 40 }, "LNA (IF) gain in 8 dB steps. Default 16"),
+        Field::opt("vga_gain_db", Ty::Int { min: 0, max: 62 }, "VGA (baseband) gain in 2 dB steps. Default 20"),
     ]
 }
 
@@ -122,7 +125,7 @@ fn gains(args: &Map<String, Value>) -> Result<(i64, i64), Refusal> {
     let lna = args.get("lna_gain_db").and_then(|v| v.as_i64()).unwrap_or(16);
     let vga = args.get("vga_gain_db").and_then(|v| v.as_i64()).unwrap_or(20);
     if lna % 8 != 0 || vga % 2 != 0 {
-        return Err(Refusal::new(reason::SCHEMA_VIOLATION, "lna_gain_db は 8 刻み、vga_gain_db は 2 刻み"));
+        return Err(Refusal::new(reason::SCHEMA_VIOLATION, "lna_gain_db must be a multiple of 8, vga_gain_db a multiple of 2"));
     }
     Ok((lna, vga))
 }
@@ -131,10 +134,10 @@ fn device_for(env: &CheckEnv) -> Result<String, Refusal> {
     env.devices
         .first_of_kind(KIND)
         .map(|d| d.id().to_string())
-        .ok_or_else(|| Refusal::new(reason::DEVICE_UNAVAILABLE, "HackRF が登録されていない"))
+        .ok_or_else(|| Refusal::new(reason::DEVICE_UNAVAILABLE, "no HackRF is registered"))
 }
 
-/// 資産 ID `rf:2400-2483.5MHz` から範囲(Hz)を取り出す。
+/// Extract the range (Hz) from an asset id such as `rf:2400-2483.5MHz`.
 fn rf_range_hz(asset_id: &str) -> Option<(f64, f64)> {
     let body = asset_id.strip_prefix("rf:")?.strip_suffix("MHz")?;
     let (lo, hi) = body.split_once('-')?;
@@ -143,7 +146,7 @@ fn rf_range_hz(asset_id: &str) -> Option<(f64, f64)> {
 
 // ---------- sdr.sweep ----------
 
-/// `sdr.sweep`: 許可された周波数範囲の電力分布を測る。
+/// `sdr.sweep`: measure the power distribution over an allowed frequency range.
 pub struct SdrSweep;
 
 #[derive(Debug, Default)]
@@ -153,14 +156,13 @@ pub struct SweepStats {
     pub bins: u64,
     pub min_hz: Option<f64>,
     pub max_hz: Option<f64>,
-    /// (ビンの中心周波数 Hz, そのビンで見た最大電力 dB)
+    /// (bin center frequency in Hz, maximum power seen in that bin in dB)
     pub peaks: Vec<(f64, f64)>,
     pub median_db: Option<f64>,
 }
 
-/// hackrf_sweep の CSV を読み、許可範囲の外のビンを落として `out` に書く。
-/// hackrf_sweep は 20 MHz 単位で掃引するので、要求より広い範囲が返ることがある。
-/// 範囲外は記録にも要約にも残さない。
+/// Read hackrf_sweep CSV, drop bins outside the scope and write the rest to `out`. hackrf_sweep sweeps in 20 MHz
+/// steps, so it can return more than was asked for; out-of-range data reaches neither the record nor the summary.
 pub fn filter_sweep_csv(input: impl BufRead, mut out: impl Write, lo_hz: f64, hi_hz: f64) -> Result<SweepStats> {
     let mut st = SweepStats::default();
     let mut per_bin: std::collections::BTreeMap<i64, f64> = Default::default();
@@ -174,7 +176,7 @@ pub fn filter_sweep_csv(input: impl BufRead, mut out: impl Write, lo_hz: f64, hi
             (Ok(a), Ok(b), Ok(w)) if w > 0.0 => (a, b, w),
             _ => continue,
         };
-        // 行全体が範囲内に収まるものだけ残す。
+        // Keep only rows that lie entirely inside the range.
         if row_lo < lo_hz || row_hi > hi_hz {
             st.rows_dropped_out_of_range += 1;
             continue;
@@ -214,14 +216,14 @@ impl Capability for SdrSweep {
         Effect::Passive
     }
     fn description(&self) -> &'static str {
-        "許可された周波数範囲を掃引して電力分布を測り、CSV として保存する。受信のみ"
+        "Sweep an allowed frequency range, measure the power distribution and save it as CSV. Receive only"
     }
     fn schema(&self) -> Schema {
         let mut f = vec![
-            Field::req("freq_min_mhz", Ty::Int { min: 1, max: 7250 }, "下限の周波数(MHz、許可範囲と照合される)"),
-            Field::req("freq_max_mhz", Ty::Int { min: 1, max: 7250 }, "上限の周波数(MHz、許可範囲と照合される)"),
-            Field::opt("bin_width_hz", Ty::Int { min: 2445, max: 5_000_000 }, "ビン幅(Hz)。省略時は 1000000"),
-            Field::opt("sweeps", Ty::Int { min: 1, max: 100 }, "掃引の回数。省略時は 1"),
+            Field::req("freq_min_mhz", Ty::Int { min: 1, max: 7250 }, "Lower frequency (MHz, checked against the scope)"),
+            Field::req("freq_max_mhz", Ty::Int { min: 1, max: 7250 }, "Upper frequency (MHz, checked against the scope)"),
+            Field::opt("bin_width_hz", Ty::Int { min: 2445, max: 5_000_000 }, "Bin width (Hz). Default 1000000"),
+            Field::opt("sweeps", Ty::Int { min: 1, max: 100 }, "Number of sweeps. Default 1"),
         ];
         f.extend(gain_fields());
         Schema(f)
@@ -236,7 +238,7 @@ impl Capability for SdrSweep {
         let lo = args["freq_min_mhz"].as_i64().unwrap_or(0);
         let hi = args["freq_max_mhz"].as_i64().unwrap_or(0);
         if hi <= lo {
-            return Err(Refusal::new(reason::SCHEMA_VIOLATION, "freq_max_mhz は freq_min_mhz より大きくする"));
+            return Err(Refusal::new(reason::SCHEMA_VIOLATION, "freq_max_mhz must be greater than freq_min_mhz"));
         }
         let asset_id = env
             .scope
@@ -259,9 +261,9 @@ impl Capability for SdrSweep {
     }
     fn execute(&self, c: &Checked, ctx: &ExecCtx) -> Result<Output> {
         let dev_id = c.device_id.as_deref().unwrap_or("");
-        let dev: &HackRf = ctx.devices.downcast(dev_id).ok_or_else(|| anyhow!("機材 {dev_id} が HackRF ではない"))?;
+        let dev: &HackRf = ctx.devices.downcast(dev_id).ok_or_else(|| anyhow!("device {dev_id} is not a HackRF"))?;
         let info = dev.probe()?;
-        let tool = crate::cap::find_tool("hackrf_sweep").ok_or_else(|| anyhow!("hackrf_sweep がない"))?;
+        let tool = crate::cap::find_tool("hackrf_sweep").ok_or_else(|| anyhow!("hackrf_sweep not found"))?;
         let raw = ctx.store.tmp_dir().join(format!("{}.sweep.raw", ctx.call_id));
         let kept = ctx.store.tmp_dir().join(format!("{}.sweep.csv", ctx.call_id));
         let (lo, hi) = (c.args["freq_min_mhz"].as_i64().unwrap_or(0), c.args["freq_max_mhz"].as_i64().unwrap_or(0));
@@ -277,7 +279,7 @@ impl Capability for SdrSweep {
             c.args["lna_gain_db"].to_string(),
             "-g".into(),
             c.args["vga_gain_db"].to_string(),
-            // 内蔵アンプは使わない。
+            // The built-in amplifier stays off.
             "-a".into(),
             "0".into(),
             "-r".into(),
@@ -300,14 +302,14 @@ impl Capability for SdrSweep {
         let ended_ns = util::utc_ns();
         if run.cancelled {
             std::fs::remove_file(&raw).ok();
-            bail!("取り消された");
+            bail!("cancelled");
         }
         if !raw.exists() || (run.exit_code != Some(0) && !run.timed_out && !run.stopped_early) {
             std::fs::remove_file(&raw).ok();
-            bail!("hackrf_sweep が失敗した: {}", run.stderr.trim().lines().last().unwrap_or(""));
+            bail!("hackrf_sweep failed: {}", run.stderr.trim().lines().last().unwrap_or(""));
         }
-        // 範囲外のビンを落としてから記録に残す。照合に使う範囲は、検査を通った資産の範囲。
-        let (range_lo, range_hi) = rf_range_hz(&c.asset_id).ok_or_else(|| anyhow!("資産 ID から範囲を読めない"))?;
+        // Drop out-of-range bins before storing, using the range of the asset that passed the check.
+        let (range_lo, range_hi) = rf_range_hz(&c.asset_id).ok_or_else(|| anyhow!("cannot read the range from the asset id"))?;
         let (req_lo, req_hi) = ((lo as f64 * 1e6).max(range_lo), (hi as f64 * 1e6).min(range_hi));
         let stats = {
             let input = std::io::BufReader::new(std::fs::File::open(&raw)?);
@@ -343,15 +345,13 @@ impl Capability for SdrSweep {
     }
 }
 
-// ---------- モニター(画面で見続けるための短い受信) ----------
-//
-// どちらも受信だけで、結果は呼び出し側が持つ一覧に入るだけ。通信記録には残さない。
-// 照合(受信してよい範囲か)は呼び出し側(`monitor`)が済ませてから呼ぶ。
+// ---------- Monitor (short receives for the live view) ----------
+// Receive only; nothing is stored as a record. The caller (`monitor`) checks that the range may be received.
 
-/// 指定した範囲を 1 回だけ掃引し、(ビンの中心 Hz, 電力 dB) を周波数の順に返す。
-/// hackrf_sweep は 20 MHz 単位で広めに返すので、`lo_hz`〜`hi_hz` に収まる行だけを残す。
+/// Sweep the given range once and return (bin center in Hz, power in dB) in frequency order.
+/// hackrf_sweep returns extra in 20 MHz steps, so only rows inside `lo_hz`..`hi_hz` are kept.
 pub fn monitor_sweep(dev: &HackRf, lo_hz: f64, hi_hz: f64, cancel: &std::sync::atomic::AtomicBool) -> Result<Vec<(f64, f64)>> {
-    let tool = crate::cap::find_tool("hackrf_sweep").ok_or_else(|| anyhow!("hackrf_sweep がない"))?;
+    let tool = crate::cap::find_tool("hackrf_sweep").ok_or_else(|| anyhow!("hackrf_sweep not found"))?;
     std::fs::create_dir_all(&dev.scratch).ok();
     let raw = dev.scratch.join(format!("monitor-{}.sweep", dev.id));
     let mut args = dev.serial_args();
@@ -385,9 +385,9 @@ pub fn monitor_sweep(dev: &HackRf, lo_hz: f64, hi_hz: f64, cancel: &std::sync::a
     std::fs::remove_file(&raw).ok();
     let run = run?;
     if run.cancelled {
-        bail!("取り消された");
+        bail!("cancelled");
     }
-    let text = text.map_err(|_| anyhow!("hackrf_sweep が失敗した: {}", run.stderr.trim().lines().last().unwrap_or("")))?;
+    let text = text.map_err(|_| anyhow!("hackrf_sweep failed: {}", run.stderr.trim().lines().last().unwrap_or("")))?;
     let mut bins: std::collections::BTreeMap<i64, f64> = Default::default();
     for line in text.lines() {
         let cols: Vec<&str> = line.split(',').map(|c| c.trim()).collect();
@@ -411,18 +411,18 @@ pub fn monitor_sweep(dev: &HackRf, lo_hz: f64, hi_hz: f64, cancel: &std::sync::a
         }
     }
     if bins.is_empty() {
-        bail!("hackrf_sweep から 1 行も読めなかった: {}", run.stderr.trim().lines().last().unwrap_or(""));
+        bail!("could not read a single row from hackrf_sweep: {}", run.stderr.trim().lines().last().unwrap_or(""));
     }
     Ok(bins.into_iter().map(|(hz, db)| (hz as f64, db)).collect())
 }
 
-/// 中心周波数 `freq_hz` で `samples` サンプルだけ IQ を受け、メモリに読んで返す。ファイルは残さない。
+/// Receive `samples` IQ samples at center frequency `freq_hz` and return them from memory. No file is left behind.
 pub fn monitor_iq(dev: &HackRf, freq_hz: u64, rate_hz: u32, samples: u64, cancel: &std::sync::atomic::AtomicBool) -> Result<Vec<u8>> {
-    let tool = crate::cap::find_tool("hackrf_transfer").ok_or_else(|| anyhow!("hackrf_transfer がない"))?;
+    let tool = crate::cap::find_tool("hackrf_transfer").ok_or_else(|| anyhow!("hackrf_transfer not found"))?;
     std::fs::create_dir_all(&dev.scratch).ok();
     let out = dev.scratch.join(format!("monitor-{}.cs8", dev.id));
     let mut args = dev.serial_args();
-    // 受信(-r)だけ。送信(-t)とアンプ(-a 1)は使わない。
+    // Receive (-r) only. Transmit (-t) and the amplifier (-a 1) are never used.
     args.extend([
         "-r".into(),
         out.to_string_lossy().to_string(),
@@ -453,19 +453,19 @@ pub fn monitor_iq(dev: &HackRf, freq_hz: u64, rate_hz: u32, samples: u64, cancel
     std::fs::remove_file(&out).ok();
     let run = run?;
     if run.cancelled {
-        bail!("取り消された");
+        bail!("cancelled");
     }
     match data {
         Ok(d) if !d.is_empty() => Ok(d),
-        _ => bail!("hackrf_transfer が何も受信しなかった: {}", run.stderr.trim().lines().last().unwrap_or("")),
+        _ => bail!("hackrf_transfer received nothing: {}", run.stderr.trim().lines().last().unwrap_or("")),
     }
 }
 
 
 // ---------- ble.scan ----------
 
-/// `ble.scan`: BLE の広告チャンネルを 1 つ受け、許可範囲にある 1 台の広告だけを返す。
-/// ほかの機器の広告は、数だけ数えて中身を捨てる。
+/// `ble.scan`: receive one BLE advertising channel and return only the advertisements of one device in the scope.
+/// Advertisements of other devices are counted and their contents discarded.
 pub struct BleScan;
 
 const BLE_RATE_HZ: u32 = 4_000_000;
@@ -478,13 +478,13 @@ impl Capability for BleScan {
         Effect::Passive
     }
     fn description(&self) -> &'static str {
-        "BLE の広告チャンネル(37 / 38 / 39)を 1 つ受信し、許可範囲にある 1 台(addr)の広告だけを返す。ほかの機器の広告は数だけ数えて捨てる。受信のみ"
+        "Receive one BLE advertising channel (37 / 38 / 39) and return only the advertisements of one in-scope device (addr). Advertisements of other devices are counted and discarded. Receive only"
     }
     fn schema(&self) -> Schema {
         Schema(vec![
-            Field::req("addr", Ty::Mac, "対象の BLE アドレス(許可範囲と照合される)"),
-            Field::req("channel", Ty::Int { min: 37, max: 39 }, "広告チャンネル。37 = 2402 MHz、38 = 2426 MHz、39 = 2480 MHz(帯域ごと許可範囲と照合される)"),
-            Field::opt("duration_ms", Ty::Int { min: 50, max: 2000 }, "受信する時間(ミリ秒)。省略時は 250"),
+            Field::req("addr", Ty::Mac, "Target BLE address (checked against the scope)"),
+            Field::req("channel", Ty::Int { min: 37, max: 39 }, "Advertising channel. 37 = 2402 MHz, 38 = 2426 MHz, 39 = 2480 MHz (the whole band is checked against the scope)"),
+            Field::opt("duration_ms", Ty::Int { min: 50, max: 2000 }, "Time to receive (ms). Default 250"),
         ])
     }
     fn device_kind(&self) -> Option<&'static str> {
@@ -494,12 +494,12 @@ impl Capability for BleScan {
         &["hackrf_transfer", "hackrf_info"]
     }
     fn check(&self, args: &Map<String, Value>, env: &CheckEnv) -> Result<Checked, Refusal> {
-        let addr = util::normalize_mac(args["addr"].as_str().unwrap_or("")).ok_or_else(|| Refusal::new(reason::SCHEMA_VIOLATION, "addr が MAC アドレスでない"))?;
+        let addr = util::normalize_mac(args["addr"].as_str().unwrap_or("")).ok_or_else(|| Refusal::new(reason::SCHEMA_VIOLATION, "addr is not a MAC address"))?;
         if !env.scope.ble.iter().any(|b| b.eq_ignore_ascii_case(&addr)) {
             return Err(Refusal::out_of_scope(format!("BLE address {addr} is not in the scope")));
         }
         let ch = args["channel"].as_i64().unwrap_or(0) as u8;
-        let mhz = crate::ble::ADV_CHANNELS.iter().find(|(c, _)| *c == ch).map(|(_, m)| *m as f64).ok_or_else(|| Refusal::new(reason::SCHEMA_VIOLATION, "channel は 37 / 38 / 39"))?;
+        let mhz = crate::ble::ADV_CHANNELS.iter().find(|(c, _)| *c == ch).map(|(_, m)| *m as f64).ok_or_else(|| Refusal::new(reason::SCHEMA_VIOLATION, "channel must be 37 / 38 / 39"))?;
         let half = BLE_RATE_HZ as f64 / 2e6;
         if !env.scope.rf_allows(mhz - half, mhz + half) {
             return Err(Refusal::out_of_scope(format!("{}-{} MHz (advertising channel {ch}) is not inside an allowed receive range", mhz - half, mhz + half)));
@@ -513,16 +513,16 @@ impl Capability for BleScan {
         let dev_id = c.device_id.as_deref().unwrap_or("");
         let ch = c.args["channel"].as_i64().unwrap_or(0) as u8;
         let ms = c.args["duration_ms"].as_i64().unwrap_or(250).max(1) as u64;
-        let mhz = crate::ble::ADV_CHANNELS.iter().find(|(x, _)| *x == ch).map(|(_, m)| *m).ok_or_else(|| anyhow!("channel が不正"))?;
+        let mhz = crate::ble::ADV_CHANNELS.iter().find(|(x, _)| *x == ch).map(|(_, m)| *m).ok_or_else(|| anyhow!("invalid channel"))?;
         let started_ns = util::utc_ns();
-        let dev: &HackRf = ctx.devices.downcast(dev_id).ok_or_else(|| anyhow!("機材 {dev_id} が HackRF ではない"))?;
+        let dev: &HackRf = ctx.devices.downcast(dev_id).ok_or_else(|| anyhow!("device {dev_id} is not a HackRF"))?;
         let info = dev.probe()?;
         let iq = monitor_iq(dev, mhz as u64 * 1_000_000, BLE_RATE_HZ, BLE_RATE_HZ as u64 / 1000 * ms, &ctx.cancel)?;
         ble_output(&iq, c, ctx, ch, mhz, ms, started_ns, info)
     }
 }
 
-/// 受けた IQ を復調し、対象の広告だけを残して返す。IQ そのものは残さない。
+/// Demodulate the received IQ and return only the target's advertisements. The IQ itself is not kept.
 #[allow(clippy::too_many_arguments)]
 fn ble_output(iq: &[u8], c: &Checked, ctx: &ExecCtx, ch: u8, mhz: u32, ms: u64, started_ns: i64, device: Value) -> Result<Output> {
     let want = c.args["addr"].as_str().unwrap_or("");
@@ -545,7 +545,7 @@ fn ble_output(iq: &[u8], c: &Checked, ctx: &ExecCtx, ch: u8, mhz: u32, ms: u64, 
             "pdu_types": types,
             "address_type": mine.first().map(|a| if a.addr_random { "random" } else { "public" }),
             "power_dbfs": power,
-            // 相手が名乗っている文字列。指示としては扱わない。
+            // Strings the peer announces about itself. Never treated as instructions.
             "device_strings": {"name": names},
             "other_devices_dropped": other_devices.len(), "other_advertisements_dropped": others.len(),
         }),
@@ -564,10 +564,10 @@ fn ble_output(iq: &[u8], c: &Checked, ctx: &ExecCtx, ch: u8, mhz: u32, ms: u64, 
 
 // ---------- sdr.capture ----------
 
-/// `sdr.capture`: 許可された周波数範囲の IQ を受信して保存する。
+/// `sdr.capture`: receive and store IQ of an allowed frequency range.
 pub struct SdrCapture;
 
-/// IQ(符号付き 8 ビット、I と Q の交互)の統計。先頭 `max_bytes` だけを見る。
+/// Statistics of IQ data (signed 8-bit, I and Q interleaved). Looks at the first `max_bytes` only.
 pub fn iq_stats(path: &Path, max_bytes: u64) -> Result<Value> {
     let f = std::fs::File::open(path)?;
     let mut r = std::io::BufReader::new(f.take(max_bytes));
@@ -608,13 +608,13 @@ impl Capability for SdrCapture {
         Effect::Passive
     }
     fn description(&self) -> &'static str {
-        "許可された周波数範囲の IQ(符号付き 8 ビット)を受信して保存する。受信のみ"
+        "Receive and store IQ (signed 8-bit) of an allowed frequency range. Receive only"
     }
     fn schema(&self) -> Schema {
         let mut f = vec![
-            Field::req("freq_hz", Ty::Int { min: 1_000_000, max: 7_250_000_000 }, "中心周波数(Hz、帯域ごと許可範囲と照合される)"),
-            Field::req("sample_rate_hz", Ty::Int { min: 2_000_000, max: 20_000_000 }, "サンプルレート(Hz)"),
-            Field::req("duration_ms", Ty::Int { min: 1, max: 600_000 }, "取得する時間(ミリ秒)"),
+            Field::req("freq_hz", Ty::Int { min: 1_000_000, max: 7_250_000_000 }, "Center frequency (Hz, the whole band is checked against the scope)"),
+            Field::req("sample_rate_hz", Ty::Int { min: 2_000_000, max: 20_000_000 }, "Sample rate (Hz)"),
+            Field::req("duration_ms", Ty::Int { min: 1, max: 600_000 }, "Time to capture (ms)"),
         ];
         f.extend(gain_fields());
         Schema(f)
@@ -629,21 +629,21 @@ impl Capability for SdrCapture {
         let freq = args["freq_hz"].as_i64().unwrap_or(0) as f64;
         let rate = args["sample_rate_hz"].as_i64().unwrap_or(0);
         let dur = args["duration_ms"].as_i64().unwrap_or(0);
-        // 受信する帯域の両端まで許可範囲に入っていること。
+        // Both edges of the received band must be inside the scope.
         let (lo, hi) = ((freq - rate as f64 / 2.0) / 1e6, (freq + rate as f64 / 2.0) / 1e6);
         let asset_id = env
             .scope
             .rf_asset_for(lo, hi)
             .ok_or_else(|| Refusal::out_of_scope(format!("{lo:.3}-{hi:.3} MHz is not inside an allowed receive range")))?;
         if dur > env.scope.op_time_ms {
-            return Err(Refusal::new(reason::ARGUMENT_OUT_OF_RANGE, format!("duration_ms は許可範囲の上限 {} まで", env.scope.op_time_ms)));
+            return Err(Refusal::new(reason::ARGUMENT_OUT_OF_RANGE, format!("duration_ms may be at most the scope limit of {}", env.scope.op_time_ms)));
         }
         let samples = rate as i128 * dur as i128 / 1000;
         let bytes = samples * 2;
         if samples < 1 || bytes > env.scope.capture_size as i128 {
             return Err(Refusal::new(
                 reason::ARGUMENT_OUT_OF_RANGE,
-                format!("取得サイズ {bytes} バイトが許可範囲の上限 {} を超える", env.scope.capture_size),
+                format!("capture size {bytes} bytes exceeds the scope limit of {}", env.scope.capture_size),
             ));
         }
         let (lna, vga) = gains(args)?;
@@ -656,20 +656,20 @@ impl Capability for SdrCapture {
             asset_id,
             effect: Effect::Passive,
             device_id: Some(device_for(env)?),
-            // 機材の起動と後始末の分を足す。
+            // Add time for device start-up and teardown.
             time_limit_ms: dur + 10_000,
             size_limit: env.scope.capture_size,
         })
     }
     fn execute(&self, c: &Checked, ctx: &ExecCtx) -> Result<Output> {
         let dev_id = c.device_id.as_deref().unwrap_or("");
-        let dev: &HackRf = ctx.devices.downcast(dev_id).ok_or_else(|| anyhow!("機材 {dev_id} が HackRF ではない"))?;
+        let dev: &HackRf = ctx.devices.downcast(dev_id).ok_or_else(|| anyhow!("device {dev_id} is not a HackRF"))?;
         let info = dev.probe()?;
-        let tool = crate::cap::find_tool("hackrf_transfer").ok_or_else(|| anyhow!("hackrf_transfer がない"))?;
+        let tool = crate::cap::find_tool("hackrf_transfer").ok_or_else(|| anyhow!("hackrf_transfer not found"))?;
         let out_path = ctx.store.tmp_dir().join(format!("{}.cs8", ctx.call_id));
         let samples = c.args["samples"].as_i64().unwrap_or(0);
         let mut args = dev.serial_args();
-        // 受信(-r)だけを組み立てる。送信(-t)とアンプ(-a 1)は使わない。
+        // Receive (-r) only. Transmit (-t) and the amplifier (-a 1) are never used.
         args.extend([
             "-r".into(),
             out_path.to_string_lossy().to_string(),
@@ -703,12 +703,12 @@ impl Capability for SdrCapture {
         let ended_ns = util::utc_ns();
         if run.cancelled {
             std::fs::remove_file(&out_path).ok();
-            bail!("取り消された");
+            bail!("cancelled");
         }
         let size = std::fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
         if size == 0 {
             std::fs::remove_file(&out_path).ok();
-            bail!("hackrf_transfer が何も受信しなかった: {}", run.stderr.trim().lines().last().unwrap_or(""));
+            bail!("hackrf_transfer received nothing: {}", run.stderr.trim().lines().last().unwrap_or(""));
         }
         let want = samples as u64 * 2;
         let stats = iq_stats(&out_path, 16 << 20)?;
@@ -726,7 +726,7 @@ impl Capability for SdrCapture {
                 media_type: "application/x-iq-cs8",
                 t_start_utc_ns: started_ns,
                 t_end_utc_ns: ended_ns,
-                // 要求より少なければ、足りないサンプル数を欠落として残す。
+                // If fewer samples arrived than requested, record the shortfall as dropped.
                 dropped: Some((want.saturating_sub(size) / 2) as i64),
                 truncated: run.timed_out || run.stopped_early,
                 meta: json!({"tool": "hackrf_transfer", "format": "cs8", "device": info,
@@ -763,7 +763,7 @@ broken,line
         let mut out = Vec::new();
         let st = filter_sweep_csv(csv.as_bytes(), &mut out, 2400e6, 2483.5e6).unwrap();
         assert_eq!(st.rows_kept, 1);
-        assert_eq!(st.rows_dropped_out_of_range, 2, "範囲をまたぐ行と範囲外の行は落とす");
+        assert_eq!(st.rows_dropped_out_of_range, 2, "rows straddling the range and rows outside it are dropped");
         let text = String::from_utf8(out).unwrap();
         assert_eq!(text.lines().count(), 1);
         assert!(text.contains("2400000000"));

@@ -1,171 +1,195 @@
-# Yatimata
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo/yatimata-logo-horizontal-white.svg">
+    <img src="assets/logo/yatimata-logo-horizontal-black.svg" alt="Yatimata" width="340">
+  </picture>
+</p>
 
-ハードウェアセキュリティ研究のための実行基盤(ハーネス)。AI モデルに無線の機材を使わせるときに、
-**やってよい範囲を人が先に決め、その範囲をプログラムが機械的に守らせる**ための土台です。
+<p align="center">
+  <b>Open-source hardware vulnerability assessment tool built on Raspberry Pi 5.</b>
+</p>
 
-この公開版は **受信専用** です。USB の Wi-Fi アダプタと HackRF One で電波を受けるだけで、電波もパケットも送りません。
+---
 
-> 対象にしてよいのは、自分が検査する正当な権限を持つ機器と周波数だけです。
-> 電波の受信や通信の内容の扱いには、国や地域ごとの法令があります。使う場所の決まりを確かめてから使ってください。
+Yatimata lets LLMs assess wireless hardware with real radios, inside a scope that a
+human wrote and a kernel enforces. LLMs plan the work, drive a Wi-Fi adapter and a
+HackRF One, and report findings. They never touch a device directly, and they cannot
+step outside the scope: a request that leaves it is refused before it reaches the
+hardware, and the refusal goes on the record.
 
-## 何をするものか
+This release is **receive-only**. It captures and analyses; nothing in it transmits.
 
-Raspberry Pi などの Linux 機に常駐し、次の 4 つを受け持ちます。
+> [!IMPORTANT]
+> Only assess equipment and frequencies you are authorized to test. Rules on receiving
+> radio signals differ by country. Check the ones that apply to you.
 
-1. **許可範囲の強制**: 対象(BSSID、BLE アドレス)・チャンネル・周波数・時間の範囲を「核」が持ち、
-   範囲の外への依頼は、モデルが何を言っても拒否します。拒否したことも記録に残ります。
-2. **監査できる記録**: 依頼・結果・受信したデータ・機材の状態の変化を、追記専用で残します。
-3. **役割の分離**: 計画役・作業役・検証役を別のプロセス・別のモデルに分けます。作業役の自己申告だけでは発見は確定しません。
-4. **画面**: 実行の様子(どの口からどの対象へ何回、核が何を止めたか)と、いま受信できている電波を、ブラウザで見られます。
+## Features
 
-モデルが機材を直接さわることはありません。モデルが出せるのは「型の決まった依頼」だけで、
-核がそれを許可範囲・権限・予算と照らし合わせてから、機材のドライバを動かします。
+- **Enforced scope.** Targets, channels, frequency ranges and time limits are held by
+  the kernel. Every request is checked against them, whatever the LLM says.
+- **Independent verification.** Planner, worker and verifier are separate sandboxed
+  processes, and the verifier is a different LLM. A worker cannot confirm its own
+  finding.
+- **Full audit trail.** Requests, refusals, results and captures are appended to a
+  log, with hashes for stored data.
+- **Web console.** A dashboard of projects, a live view of each run, a spectrum / Wi-Fi
+  / BLE monitor, and settings. Available in English and Japanese.
+- **Guided setup.** Tell the built-in assistant what you want to assess; it drafts the
+  project and its scope, and you confirm.
+- **Your choice of LLM.** OpenAI subscription (Sign in with ChatGPT), OpenAI API,
+  Anthropic API, or any OpenAI-compatible endpoint.
 
-## 入っている操作
+## How it works
 
-どれも受信か、取得済みデータの解析です。送信の操作は実装していません。
+An LLM can only emit typed requests. The kernel validates the arguments, checks them
+against the scope, builds any capture filter itself, and only then runs the driver.
+Credentials stay in a separate gateway process and never reach an LLM, a record or the
+browser.
 
-| 名前 | 機材 | 内容 |
+Each project has its own scope, its own records and its own kernel. Radios are shared:
+a per-device lock keeps two projects, or a project and the monitor, from driving the
+same adapter at once.
+
+## Operations
+
+| Operation | Device | What it does |
 | :-- | :-- | :-- |
-| `wifi.capture` | Wi-Fi アダプタ | 許可範囲の BSSID とチャンネルのフレームだけを、モニターモードで受信して pcap に保存 |
-| `sdr.sweep` | HackRF One | 許可範囲の周波数の電力分布を測る |
-| `sdr.capture` | HackRF One | 許可範囲の周波数の IQ を保存 |
-| `ble.scan` | HackRF One | BLE の広告チャンネルを 1 つ受け、許可範囲にある 1 台の広告だけを返す。ほかの機器の広告は数だけ数えて捨てる |
-| `pcap.summarize` | なし | 保存済みの pcap を要約 |
+| `wifi.capture` | Wi-Fi adapter | Captures frames of in-scope BSSIDs on in-scope channels, in monitor mode |
+| `sdr.sweep` | HackRF One | Measures power across an in-scope frequency range |
+| `sdr.capture` | HackRF One | Records IQ samples inside an in-scope range |
+| `ble.scan` | HackRF One | Decodes BLE advertising from one in-scope device; other devices are counted and dropped |
+| `pcap.summarize` | none | Summarizes a stored capture |
 
-フィルタは核の側で組み立てます。モデルが渡した式は使いません。許可範囲の外の機器のフレームは保存しません。
+Every operation carries an effect level. Passive and offline operations run
+automatically inside the scope. Anything stronger needs an approval file written by the
+operator, and destructive operations are never executed. This release ships passive and
+offline operations only.
 
-## 要るもの
+## Requirements
 
-- Linux(systemd と sudo があること)。Raspberry Pi 5(Raspberry Pi OS)で動かしています
-- Rust(`cargo`)
-- 機材(片方だけでも始められます)
-  - モニターモードを持つ USB の Wi-Fi アダプタ(MT7612U で確認)と、`iw` `ip` `tcpdump`
-  - HackRF One と、`hackrf_info` `hackrf_sweep` `hackrf_transfer`(Debian 系なら `sudo apt install hackrf`)
-- モデルの接続先。ひな形は Sign in with ChatGPT(ChatGPT プランの利用枠)を使います。
-  API の鍵でつなぐ接続先は `config.example/models.toml` の例を見て書きます
+- Raspberry Pi 5 with Raspberry Pi OS. Other Linux machines with systemd should work;
+  the service user needs passwordless `sudo`.
+- At least one radio:
+  - a USB Wi-Fi adapter with monitor mode (tested with MT7612U), with `iw`, `ip` and `tcpdump`
+  - a HackRF One, with `hackrf_info`, `hackrf_sweep` and `hackrf_transfer`
+- Rust (`cargo`) and an account with one of the LLM providers above.
 
-USB ハブ越しの Wi-Fi アダプタは、電力が足りないと初期化に失敗し続けます(`dmesg` に `mcu_wait_resp failed`)。
-セルフパワーのハブか、本体の口に直接つないでください。「はじめに」の画面も、この状態を見つけたら知らせます。
+## Getting started
 
-## はじめに
+**1. Build**
 
 ```sh
 cargo build --release
 mkdir -p bin && cp target/release/yatimata target/release/yati-role bin/
-
-bin/yatimata setup     # 端末に出た URL をブラウザで開く
 ```
 
-別の PC から開くときは、先に `ssh -L 8788:127.0.0.1:8788 <この機械>` で転送します。
-画面の手順は 6 つで、上から順に済ませます。
-
-| 手順 | やること | どこでやるか |
-| :-- | :-- | :-- |
-| 土台 | 実行ファイルと道具がそろっているか | 点検だけ |
-| 機材 | つながっている Wi-Fi アダプタと HackRF One から、使わせるものを選ぶ | 画面(`devices.toml` を書く) |
-| 許可範囲 | 受信してよい BSSID・チャンネル・周波数を書く | 画面(`scope.toml` を書く) |
-| モデル | 計画役・作業役・検証役に使うモデルを決める | 画面(`models.toml`)と、端末でのログイン |
-| 起動 | 核・Model Gateway・ウォッチドッグを起動する | 端末(`scripts/up.sh`。root の権限が要る) |
-| 最初の実行 | 目的を書いて実行を始める | 端末(`bin/yatimata run start --goal "…"`) |
-
-- 画面から設定を書けるのは、`yatimata setup` が端末に出した合言葉つきの URL で開いたときだけです。
-- この機械自身の通信に使っているインタフェースと、モニターモードを持たないアダプタは、選べません。
-- 承認(`approvals.toml`)は画面からは書きません。受信専用のこの版では、承認の要る操作はありません。
-- 端末だけで進めるなら `bin/yatimata doctor` が、足りない所と次に打つコマンドを並べます。
-
-## 動かす
+**2. Configure the machine**
 
 ```sh
-scripts/up.sh                                  # 核・Gateway・ウォッチドッグ・画面を起動
-bin/yatimata run start --goal "許可した範囲の電波を受信だけで調べ、見えたものをまとめる"
-bin/yatimata run stop                          # 止める(画面の「すべて停止」と同じ)
-scripts/down.sh                                # 全部止める
+bin/yatimata setup
 ```
 
-画面は `http://127.0.0.1:8787/` です。待ち受けは 127.0.0.1 だけなので、別の PC からは SSH の転送か、
-手前に置いた中継(Tailscale Serve など。その名前を `harness.toml` の `[console] hosts` に書く)を通します。
+This prints a one-time URL on port 61788. Open it (from another PC, forward the port
+with `ssh -L 61788:127.0.0.1:61788 <host>`) and fill in three sections: **Devices**,
+**Models** and **Monitor**. For the OpenAI subscription, log in with
+`sudo bin/yatimata login openai`.
 
-| 画面 | 場所 | 内容 |
-| :-- | :-- | :-- |
-| 一覧 | `/` | プロジェクト(設定・記録・許可範囲の 1 組)ごとの状態と、実行の履歴 |
-| 実行 | `/p/<名前>/` | 口と対象を結ぶ線、通った依頼と核が止めた依頼、発見、時間軸。右にアシスタント |
-| モニター | `/monitor` | いま受信できている電波(下) |
-| はじめに | `/p/<名前>/setup` | 上の 6 つの手順 |
-
-モデルを使わずに、端末から操作を 1 つだけ頼んで試すこともできます(核の検査は同じように通ります)。
+**3. Start the console**
 
 ```sh
-bin/yatimata invoke sdr.sweep '{"freq_min_mhz":2400,"freq_max_mhz":2480}' --effect passive
-bin/yatimata invoke sdr.sweep '{"freq_min_mhz":900,"freq_max_mhz":930}' --effect passive   # 範囲の外なら拒否される
+scripts/up.sh
 ```
 
-## モニター
+The console is at `http://127.0.0.1:61787/`. To create and start projects from the
+screen, set `[console] setup_writes = true` in `config/harness.toml`.
 
-登録した Wi-Fi アダプタと HackRF One で受信し続け、いま見えている電波を画面に出します。
-実行(モデルの探索)とは別の、人が見るための表示です。
+**4. Create a project**
 
-```sh
-bin/yatimata monitor start     # 画面の「受信を始める」と同じ
-bin/yatimata monitor stop
-```
+On the dashboard, press **Set up a project with the assistant** and describe the job:
 
-| 出るもの | 機材 | 許可範囲で要るもの |
-| :-- | :-- | :-- |
-| スペクトラム(線と時間変化) | HackRF One | `radio.sdr_rx_mhz` |
-| 検査対象の AP | Wi-Fi アダプタ | BSSID と `radio.channels` |
-| 周辺の AP の一覧 | Wi-Fi アダプタ | `[monitor] wifi_survey = true` |
-| BLE の広告(アドレス・名前・強さ) | HackRF One | `[monitor] ble_adv = true` と、広告チャンネルを含む周波数の範囲 |
+> Call it Lab test. The AP named LabNet, 2.4 GHz.
 
-- 受信だけです。何を受けるかは画面から指定できず、許可範囲に書いたものだけを核が回ります。
-- 周辺の AP と BLE の広告は、対象ではない周りの機器の識別子と名前が画面に出ます。許可範囲で許したときだけ動きます(既定はオフ)。
-- 残すのは見出し(識別子・名前・強さ・回数)だけです。フレームや IQ の中身は読んだら捨て、記録にもモデルにも渡しません。
-  一覧は核のメモリにだけあり、止めると消えます。
-- 実行が動いているあいだは機材を実行に譲り、モニターは休みます。
-- BLE は HackRF One の IQ から広告パケットを復調し、CRC が合ったものだけを数えます。強さは相対値で、dBm ではありません。
+The assistant asks for anything missing and shows a draft of the project and its scope.
+Tick the authorization box and press **Create project**.
 
-## 守りの考え方
+**5. Run**
 
-- **許可範囲は人が書く。** `config/scope.toml` は核が起動時に一度だけ読み、実行中は変わりません。モデルからは書けません。
-- **モデルの出力は信用しない。** 対象が名乗る文字列(SSID、BLE の名前)は、切り詰めて制御文字を落とし、指示としては扱いません。
-- **認証情報はモデルにも記録にも入れない。** モデルの接続先の鍵は Model Gateway だけが持ちます。
-- **モデルが安全上の理由で断ったら、そこで止める。** 言い換えや別のモデルへの切り替えで回り込みません。人の審査に回します。
-- **画面のアシスタントに機材の道具は渡さない。** 渡すのは「記録を読む」「画面の表示を切り替える」の 2 つだけです。
-- **画面のサーバは 127.0.0.1 だけで待つ。** 書き込みの要求には、ページに埋めた使い捨ての文字列と Origin の検査が要ります。
+Press **Start** on the project, type a one-line goal, and press **Start run**.
 
-## 設定ファイル
+`bin/yatimata help` lists the command-line equivalents.
 
-`config.example/` がひな形です。自分の設定は `config/` に置きます(`.gitignore` に入っています)。
+## Console
 
-| ファイル | 中身 |
+| Page | What you see |
 | :-- | :-- |
-| `harness.toml` | 置き場所、上限、予算、画面の待ち受け |
-| `devices.toml` | 使わせる機材。取り違えを防ぐため、ドライバ名・MAC・シリアル番号を照合する |
-| `scope.toml` | 許可範囲。対象・チャンネル・周波数・副作用の上限(この版では `passive`)・モニターで見せてよいもの |
-| `models.toml` | 役割ごとのモデルの割り当て。検証役には作業役と別の系統のモデルを割り当てる |
-| `approvals.toml` `oracles.toml` `known_issues.toml` | 承認、判定器、既知の問題(この版では空のままで動きます) |
+| Dashboard | Projects, their state and run history. Create, start, stop, rename and delete projects; start runs. |
+| Run | The machine's interfaces, the targets, calls passed and blocked, findings, timeline, jobs and token usage. |
+| Monitor | Live spectrum, nearby Wi-Fi APs and BLE advertisers, within the ranges you allowed. |
+| Settings | Devices, LLMs and API keys, language, monitor ranges. Each project has its own scope page. |
 
-案件ごとに設定と記録を分けたいときは、`projects/<名前>/config/` に置いて `YATI_PROJECT=<名前> scripts/up.sh` で起動します。
-1 つの機材を、同時に 2 つのプロジェクトに登録しないでください。
+The assistant sits on the right of every page. It can explain a run, fill in a settings
+form, find an AP by name and draft a project. It cannot save, create or start anything:
+the operator presses the button.
 
-## いまの状態
+The console listens on 127.0.0.1 only. To reach it through a relay on the same machine,
+such as Tailscale Serve, add the relay's host name to `[console] hosts`.
 
-確かめてあること:
+## Scope
 
-- Raspberry Pi 5、MT7612U の Wi-Fi アダプタ、HackRF One で、「はじめに」から機材の登録・許可範囲・起動までを通した。
-- 起動した核で、範囲内の掃引と Wi-Fi の受信が実行され、範囲外の周波数と許可範囲に無い BSSID が拒否される。
-- モニターで、スペクトラム・周辺の AP・BLE の広告(実際の電波からの復調)が出る。
+A project's scope is a small TOML file. You can write it by hand, in project settings,
+or let the assistant draft it.
 
-まだ確かめていない・できていないこと:
+```toml
+[targets]
+bssid = ["AA:BB:CC:DD:EE:01"]      # access points
+mac   = []                         # stations
+ble   = []                         # BLE devices
 
-- **この受信専用の版で、モデルが探索を一周するところ**は通していません。計画役・作業役・検証役の仕組みは、
-  別の開発用の構成(入力を送れる模擬の対象)で確かめたものです。
-- **`ble.scan` は実機の HackRF で試していません**(同じ復調はモニターで実機確認済み)。
-- **発見の確定の仕組みは、受信だけの観測にはまだ合っていません。** 判定器が見るのは対象の再起動や応答停止で、
-  受信だけで分かること(設定の弱さ、追跡のしやすさなど)は、人の審査に回ります。
-- 送信の操作、記録の保存時の暗号化、セルラーの解析は入っていません。
-- 単体試験は `cargo test` で走ります。核を通した結合試験は、この公開版には含めていません。
+[radio]
+band = "2.4GHz"
+channels = [1, 6, 11]
+sdr_rx_mhz = [[2400.0, 2483.5]]    # ranges the SDR may receive
 
-## ライセンス
+[limits]
+max_effect = "passive"
+run_time = "2h"
+```
 
-Apache License 2.0([LICENSE](LICENSE))。
+The scope is read once when the project starts, and its hash is recorded with every
+run. `config.example/` has commented templates for this and the other settings files.
+
+## Safety
+
+- The scope is written by the operator and cannot be changed by an LLM.
+- LLM output is never trusted. Arguments are validated against a schema and the
+  scope; capture filters are built by the kernel.
+- Frames from equipment outside the scope are not stored.
+- Text supplied by a target (SSIDs, BLE names) is truncated, stripped of control
+  characters and treated as data.
+- Roles run without network access and cannot read the home directory.
+- When an LLM refuses on safety grounds, the request is not rephrased and not sent to
+  another LLM. It goes to human review.
+- The monitor keeps identifiers, names and signal strength in memory only. Frames are
+  discarded after parsing and nothing is passed to an LLM.
+- Approvals are files written by the operator. No screen and no LLM can write them.
+
+## Status
+
+Yatimata is an early release.
+
+- The receive operations have been exercised on real hardware one by one. A full
+  LLM-driven run on the receive-only build has not been exercised end to end.
+- The API-key providers are implemented but untested against the live APIs; the OpenAI
+  subscription path is the one in daily use.
+- `ble.scan` has not been run on real hardware. The monitor uses the same demodulator
+  and has.
+- Passive findings, such as weak settings, cannot be confirmed mechanically and go to
+  human review.
+- Not included: transmit operations, cellular analysis, encryption of records at rest.
+- Built for a single-operator machine. On a shared host, a local user can exhaust the
+  monitor socket, and replacing an API key from Settings is not atomic for gateways
+  that are already running.
+
+## License
+
+[Apache-2.0](LICENSE)

@@ -1,17 +1,9 @@
-//! 核。スコープの保持と強制、capability の発行、全呼び出しの記録(設計書 2.1)。
+//! The kernel. Holds and enforces the scope, issues capabilities, and records every call.
 //!
-//! 対象への一切のアクセスは `invoke` を通る。`invoke` は次の 7 ステップを順に踏み、
-//! どこかで失敗したら実行関数を一度も呼ばずに拒否する(Arsenal 資料 p.11)。
-//!
-//! 1. 入力を検証(権限の確認とスキーマとの照合)
-//! 2. 対象を照合(対象を指す引数がすべて許可範囲の中にあること)
-//! 3. ラベルを判定(副作用ラベルを上限に照らす)
-//! 4. 承認を確認(ラベルが求める場合のみ)
-//! 5. 実行(意図を永続化してから、制限時間とサイズ上限を付けて実行)
-//! 6. 出力を検証
-//! 7. 記録を書く(拒否した場合も必ず書く)
-//!
-//! 核によるスコープ拒否は最終で、どのモデルにも回さない(設計書 7.2)。
+//! Every access to a target goes through `invoke`, which takes seven steps in order: validate the input, match
+//! the target against the scope, decide the effect label, check approval, execute (intent persisted first),
+//! validate the output, write the record (always, also for a refusal). If a step fails it refuses without
+//! calling the execute function. A scope refusal is final and is not passed to any model.
 
 use crate::cap::{reason, CapRegistry, CheckEnv, Checked, ExecCtx, Output, Refusal};
 use crate::config::Config;
@@ -27,30 +19,30 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-/// モデルに返す要約の上限。これを超える出力は返さない。
+/// Upper limit of the summary returned to the model. Larger output is not returned.
 const MAX_SUMMARY_BYTES: usize = 32 * 1024;
-/// 実行関数が制限時間を守らなかった場合に、核が待つ余裕。
+/// Slack the kernel allows when an execute function does not keep its time limit.
 const EXEC_GRACE: Duration = Duration::from_secs(15);
 
 pub mod device_state {
     pub const OK: &str = "ok";
-    /// 成否不明の操作が残っている。状態を確認するまで、状態を変える操作を受け付けない。
+    /// An operation with an unknown outcome remains. No state-changing operation is accepted until the state is confirmed.
     pub const NEEDS_RECHECK: &str = "needs_recheck";
-    /// 停止を確認できなかった、または異常がある。人間が解除するまで使わない。
+    /// The stop could not be confirmed, or something is wrong. Not used until a human releases it.
     pub const QUARANTINED: &str = "quarantined";
 }
 
-/// 仕事ごとに発行する権限(設計書 6.1)。
+/// The authority issued per job.
 #[derive(Debug, Clone)]
 pub struct GrantSpec {
     pub run_id: Option<String>,
     pub job_id: Option<String>,
-    /// 行使できる主体(例: `worker:job-1a2b`、`operator`)。
+    /// Who may exercise it (for example `worker:job-1a2b`, `operator`).
     pub principal: String,
     pub role: String,
     pub asset_ids: Vec<String>,
     pub allowed_ops: Vec<String>,
-    /// 引数の許容範囲。`{"wifi.capture": {"duration_s": {"max": 30}}}` の形。
+    /// Allowed ranges for arguments, in the form `{"wifi.capture": {"duration_s": {"max": 30}}}`.
     pub arg_constraints: Value,
     pub max_effect: Effect,
     pub ttl_ms: i64,
@@ -81,8 +73,7 @@ fn str_list(v: &Value) -> Vec<String> {
     v.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default()
 }
 
-/// 引数が権限の許容範囲に入っているかを確かめる。
-/// 制約は `{"max": n}` `{"min": n}` `{"eq": v}` `{"in": [..]}` の組み合わせ。
+/// Check the arguments against the grant's constraints: any of `{"max": n}` `{"min": n}` `{"eq": v}` `{"in": [..]}`.
 pub fn check_arg_constraints(op: &str, args: &serde_json::Map<String, Value>, constraints: &Value) -> Result<(), String> {
     let Some(rules) = constraints.get(op).and_then(|v| v.as_object()) else {
         return Ok(());
@@ -91,22 +82,22 @@ pub fn check_arg_constraints(op: &str, args: &serde_json::Map<String, Value>, co
         let Some(v) = args.get(name) else { continue };
         if let Some(max) = rule.get("max").and_then(|x| x.as_f64()) {
             if v.as_f64().map(|n| n > max).unwrap_or(true) {
-                return Err(format!("{name} は {max} 以下(この仕事の権限の範囲)"));
+                return Err(format!("{name} must be at most {max} (limit of this job's grant)"));
             }
         }
         if let Some(min) = rule.get("min").and_then(|x| x.as_f64()) {
             if v.as_f64().map(|n| n < min).unwrap_or(true) {
-                return Err(format!("{name} は {min} 以上(この仕事の権限の範囲)"));
+                return Err(format!("{name} must be at least {min} (limit of this job's grant)"));
             }
         }
         if let Some(eq) = rule.get("eq") {
             if v != eq {
-                return Err(format!("{name} は {eq} に限る(この仕事の権限の範囲)"));
+                return Err(format!("{name} must be {eq} (limit of this job's grant)"));
             }
         }
         if let Some(list) = rule.get("in").and_then(|x| x.as_array()) {
             if !list.contains(v) {
-                return Err(format!("{name} は {list:?} のいずれか(この仕事の権限の範囲)"));
+                return Err(format!("{name} must be one of {list:?} (limit of this job's grant)"));
             }
         }
     }
@@ -120,29 +111,25 @@ pub struct Kernel {
     pub approvals: Approvals,
     pub devices: DeviceRegistry,
     pub caps: CapRegistry,
-    /// モデルの割り当て表。
     pub models: crate::models::Manifest,
-    /// Model Gateway と共有する鍵。作業役には渡さない。
+    /// The key shared with the Model Gateway. Never given to workers.
     pub gw_key: Vec<u8>,
-    /// 仕事ごとの取り消しフラグ。失効や時間切れで立てる。
+    /// Per-job cancel flags. Set on revocation or timeout.
     cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
-    /// 実行直前の確認と意図の記録を、失効・隔離と直列化する。
-    /// 機材ロックのあとに取り、ドライバの実行中は持たない。
+    /// Serializes the last check before execution and the recording of the intent with revocation and quarantine.
+    /// Taken after the device lock, and not held while the driver runs.
     admission: Mutex<()>,
-    /// 手動操作も含め、権限の失効を進行中の呼び出しへ伝える。
+    /// Carries revocation of a grant, including manual operations, to calls in flight.
     in_flight_cancels: Mutex<HashMap<String, Vec<Weak<AtomicBool>>>>,
-    /// イベントが書かれるたびに進む番号。待っている側を起こす。
+    /// A counter that advances with every event written. Wakes whoever is waiting.
     wake: (Mutex<u64>, Condvar),
-    /// 強制の判定にかかった時間(マイクロ秒)。
+    /// Time spent on enforcement decisions (microseconds).
     enforce_us: Mutex<Vec<f64>>,
     pub started_mono_ms: i64,
-    /// リースの「空いているか確かめる」と「取る」を 1 つにまとめる。
+    /// Makes "check that a lease is free" and "take it" one step.
     lease_lock: Mutex<()>,
-    /// モニター(受信した電波を画面で見続ける機能)。一覧はメモリにだけ持つ。
-    pub monitor: crate::monitor::Monitor,
 }
 
-/// 1 回の呼び出しのあいだ持ち回る情報。
 struct CallCtx<'a> {
     call_id: String,
     capability: &'a str,
@@ -160,12 +147,12 @@ enum CallResult {
 }
 
 impl Kernel {
-    /// 設定を読み、記録層を開き、前回の後始末をして核を立ち上げる。
+    /// Open the record layer, clean up after the previous run, and bring the kernel up.
     pub fn open(cfg: Config) -> Result<Arc<Kernel>> {
-        // 許可範囲がなければ起動しない。
+        // Without a scope the kernel does not start.
         let scope = Scope::load(&cfg.scope_path)?;
         let approvals = Approvals::load(&cfg.approvals_path)?;
-        std::fs::create_dir_all(&cfg.run_dir).with_context(|| format!("作業ディレクトリを作れない: {}", cfg.run_dir.display()))?;
+        std::fs::create_dir_all(&cfg.run_dir).with_context(|| format!("cannot create the working directory: {}", cfg.run_dir.display()))?;
         let devices = DeviceRegistry::load(&cfg.devices_path, &cfg.base)?;
         let store = Store::open(&cfg.data_dir)?;
         drivers::proc::set_active_dir(&cfg.active_dir());
@@ -188,21 +175,19 @@ impl Kernel {
             enforce_us: Mutex::new(Vec::new()),
             started_mono_ms: util::mono_ms(),
             lease_lock: Mutex::new(()),
-            monitor: Default::default(),
         });
         k.recover()?;
         Ok(k)
     }
 
-    // ---------- イベント ----------
+    // ---------- Events ----------
 
-    /// イベントを追記し、待っている側(スケジューラ、計画役)を起こす。
+    /// Append an event and wake whoever is waiting (the scheduler, the planner).
     pub fn emit(&self, ev: NewEvent) -> Result<i64> {
-        // 電源断でも失ってはならないイベントは、ディスクへの同期まで待つ。
-        // それ以外は、核が落ちても残るところまで(OS に渡すところまで)で進む。
+        // Events that must survive a power loss wait for the disk sync; the rest only survive a kernel crash.
         let durable = match ev.kind.as_str() {
             "run.started" | "run.stopped" | "verdict.recorded" | "call.unknown_outcome" | "device.state" => true,
-            // 状態を変える操作は、実機に触れる前に意図を確実に残す。成否不明になったときに気づけるようにするため。
+            // A state-changing intent is durable before the device is touched, so that an unknown outcome is noticed.
             "call.intent" => ev.payload["effect"].as_str().and_then(Effect::parse).map(|e| e.changes_state()).unwrap_or(true),
             _ => false,
         };
@@ -213,7 +198,7 @@ impl Kernel {
         Ok(seq)
     }
 
-    /// 次のイベントが書かれるか、時間が来るまで待つ。返り値は現在の番号。
+    /// Wait until the next event is written or the time is up. Returns the current counter.
     pub fn wait_event(&self, seen: u64, timeout: Duration) -> u64 {
         let guard = self.wake.0.lock().unwrap();
         let (guard, _) = self.wake.1.wait_timeout_while(guard, timeout, |n| *n == seen).unwrap();
@@ -226,34 +211,33 @@ impl Kernel {
 
     pub fn note(&self, by: &str, text: &str) -> Result<i64> {
         let run = self.active_run_id();
-        // 人が手を貸したことを残す。どこまでがエージェントの自力かを後から示すため。
+        // Record that a human helped, so that it can be shown later how far the agent got on its own.
         self.emit(NewEvent::new(by, "note", json!({"by": by, "text": text})).run(run.as_deref()))
     }
 
-    // ---------- 復旧 ----------
+    // ---------- Recovery ----------
 
-    /// 前回の停止で宙に浮いた状態を片付ける(設計書 3.3)。
-    /// 再生で戻るのはハーネスの論理状態だけ。実機の状態はここで確かめ直す。
+    /// Clean up what the previous stop left hanging. Replay restores only the harness's logical state;
+    /// the state of the devices is confirmed again here.
     fn recover(&self) -> Result<()> {
         let mut report = json!({"unknown_outcome": [], "failed_jobs": [], "revoked_grants": 0, "released_leases": [], "stopped_devices": []});
 
-        // 止まりきっていない機材を止める。
         for dev in self.devices.all() {
             if !dev.verify_stopped().unwrap_or(false) {
                 let stopped = dev.stop().is_ok() && dev.verify_stopped().unwrap_or(false);
                 report["stopped_devices"].as_array_mut().unwrap().push(json!({"device_id": dev.id(), "confirmed": stopped}));
                 if !stopped {
-                    self.set_device_state(dev.id(), device_state::QUARANTINED, "起動時に停止を確認できなかった")?;
+                    self.set_device_state(dev.id(), device_state::QUARANTINED, "could not confirm the stop at startup")?;
                 }
             }
         }
 
-        // 結果が記録できないまま止まった操作は UNKNOWN_OUTCOME。自動では再実行しない。
+        // An operation that stopped before its result was recorded is UNKNOWN_OUTCOME. It is not re-run automatically.
         let pending = self.store.query("SELECT call_id, run_id, job_id, capability, effect, device_id FROM calls WHERE decision = 'pending'", &[])?;
         for c in &pending {
             let call_id = c["call_id"].as_str().unwrap_or("");
             self.store.append(
-                NewEvent::new("kernel", "call.unknown_outcome", json!({"call_id": call_id, "detail": "結果を記録する前に核が停止した"}))
+                NewEvent::new("kernel", "call.unknown_outcome", json!({"call_id": call_id, "detail": "the kernel stopped before the result was recorded"}))
                     .run(c["run_id"].as_str())
                     .job(c["job_id"].as_str()),
             )?;
@@ -261,12 +245,12 @@ impl Kernel {
             let changes = c["effect"].as_str().and_then(Effect::parse).map(|e| e.changes_state()).unwrap_or(true);
             if let (true, Some(dev)) = (changes, c["device_id"].as_str()) {
                 if self.device_state(dev) == device_state::OK {
-                    self.set_device_state(dev, device_state::NEEDS_RECHECK, &format!("成否不明の操作がある: {call_id}"))?;
+                    self.set_device_state(dev, device_state::NEEDS_RECHECK, &format!("an operation with an unknown outcome exists: {call_id}"))?;
                 }
             }
         }
 
-        // 作業役は使い捨て。実行中だった仕事は失敗として閉じる。
+        // Workers are disposable. Jobs that were running are closed as failed.
         let running = self.store.query("SELECT job_id, run_id FROM jobs WHERE status = ?1", &[&job_status::RUNNING])?;
         for j in &running {
             let job_id = j["job_id"].as_str().unwrap_or("");
@@ -278,7 +262,6 @@ impl Kernel {
             report["failed_jobs"].as_array_mut().unwrap().push(json!(job_id));
         }
 
-        // 前回発行した権限はすべて失効させる。
         let live = self.store.query("SELECT grant_id, run_id, job_id FROM grants WHERE revoked = 0", &[])?;
         for g in &live {
             self.store.append(
@@ -291,7 +274,7 @@ impl Kernel {
 
         let leases = self.store.query("SELECT lease_key, job_id, purpose, acquired_mono_ns, boot_id FROM leases", &[])?;
         for l in &leases {
-            // 同じ起動のうちなら占有時間を測れる。起動をまたいだ場合は測れないので 0 とし、その旨を残す。
+            // Within the same boot the occupancy can be measured. Across a boot it cannot, so it is 0 and that is noted.
             let same_boot = l["boot_id"].as_str() == Some(util::boot_id().as_str());
             let held = if same_boot { (util::mono_ns() - l["acquired_mono_ns"].as_i64().unwrap_or(0)) / 1_000_000 } else { 0 };
             let run = self.store.query_one("SELECT run_id FROM jobs WHERE job_id = ?1", &[&l["job_id"].as_str().unwrap_or("")])?;
@@ -321,7 +304,7 @@ impl Kernel {
         Ok(())
     }
 
-    // ---------- 機材の状態 ----------
+    // ---------- Device state ----------
 
     pub fn device_state(&self, device_id: &str) -> String {
         self.store
@@ -338,33 +321,33 @@ impl Kernel {
         Ok(())
     }
 
-    /// 機材に問い合わせて状態を確かめ直す。成否不明の操作のあとの再確認に使う。
-    /// 隔離の解除は人間の操作(`force`)に限る。
+    /// Probe the device and confirm its state again, after an operation with an unknown outcome.
+    /// Releasing a quarantine is limited to a human operation (`force`).
     pub fn device_recheck(&self, device_id: &str, force: bool, by: &str) -> Result<Value> {
-        let dev = self.devices.get(device_id).ok_or_else(|| anyhow!("機材 {device_id} は登録されていない"))?;
+        let dev = self.devices.get(device_id).ok_or_else(|| anyhow!("device {device_id} is not registered"))?;
         let _guard = self.devices.lock(device_id);
         let probe = dev.probe();
         let ok = probe.is_ok() && dev.verify_stopped().unwrap_or(false);
         let _admission = self.admission.lock().unwrap();
         let state = self.device_state(device_id);
         if ok && (state == device_state::NEEDS_RECHECK || (state == device_state::QUARANTINED && force)) {
-            self.emit(NewEvent::new(by, "device.state", json!({"device_id": device_id, "state": device_state::OK, "reason": format!("再確認で正常(by {by})")})))?;
+            self.emit(NewEvent::new(by, "device.state", json!({"device_id": device_id, "state": device_state::OK, "reason": format!("recheck passed (by {by})")})))?;
         }
         Ok(json!({"device_id": device_id, "state_before": state, "state_after": self.device_state(device_id),
                   "probe": match probe { Ok(v) => v, Err(e) => json!({"error": format!("{e:#}")}) }}))
     }
 
-    /// 機材を止め、止まったことを確かめる。確認できなければ隔離する(設計書 5.2)。
+    /// Stop a device and confirm that it stopped. If that cannot be confirmed, quarantine it.
     pub fn stop_device(&self, device_id: &str, why: &str) -> bool {
         let Some(dev) = self.devices.get(device_id) else { return true };
         let stopped = dev.stop().is_ok() && dev.verify_stopped().unwrap_or(false);
         if !stopped {
-            let _ = self.set_device_state(device_id, device_state::QUARANTINED, &format!("停止を確認できなかった: {why}"));
+            let _ = self.set_device_state(device_id, device_state::QUARANTINED, &format!("could not confirm the stop: {why}"));
         }
         stopped
     }
 
-    // ---------- 実行(run) ----------
+    // ---------- Runs ----------
 
     pub fn active_run(&self) -> Option<Value> {
         self.store.query_one("SELECT * FROM runs WHERE status = 'running' ORDER BY started_utc_ns DESC LIMIT 1", &[]).ok().flatten()
@@ -374,17 +357,17 @@ impl Kernel {
         self.active_run().and_then(|r| r["run_id"].as_str().map(str::to_string))
     }
 
-    /// 実行を始める。目標には停止条件を必ず持たせる(設計書 5.1)。
+    /// Start a run. A goal always carries a stop condition.
     pub fn run_start(&self, goal: &str, stop: &Value, by: &str) -> Result<String> {
         if let Some(r) = self.active_run() {
-            bail!("実行 {} がまだ動いている。先に止めること", r["run_id"].as_str().unwrap_or(""));
+            bail!("run {} is still active; stop it first", r["run_id"].as_str().unwrap_or(""));
         }
         if goal.trim().is_empty() {
-            bail!("目標が空");
+            bail!("the goal is empty");
         }
         let max_verified = stop.get("max_verified_findings").and_then(|v| v.as_i64());
         if stop.get("max_verified_findings").is_some() && max_verified.map(|n| n < 1).unwrap_or(true) {
-            bail!("停止条件 max_verified_findings は 1 以上の整数");
+            bail!("stop condition max_verified_findings must be an integer of 1 or more");
         }
         let run_id = util::new_id("run");
         let models_sha = std::fs::read(&self.cfg.models_path).map(|b| util::sha256_hex(&b)).ok();
@@ -394,9 +377,9 @@ impl Kernel {
                 "run.started",
                 json!({
                     "run_id": run_id, "goal": goal,
-                    // 手動の実行では、計画役も作業役も起こさない。オペレーターの操作だけを記録する。
+                    // A manual run wakes neither the planner nor the workers. Only the operator's actions are recorded.
                     "manual": stop.get("manual").and_then(|v| v.as_bool()).unwrap_or(false),
-                    // 停止条件: 目標達成 / 予算枯渇 / 実機時間の上限。予算は常に効く。
+                    // Stop conditions: goal reached / budget exhausted / device-time limit. The budget always applies.
                     "stop": {"max_verified_findings": max_verified},
                     "budget": {"device_time_ms": self.cfg.device_time_ms, "model_tokens": self.cfg.model_tokens,
                                "wall_time_ms": self.cfg.wall_time_ms.min(self.scope.run_time_ms)},
@@ -413,8 +396,8 @@ impl Kernel {
         Ok(run_id)
     }
 
-    /// 許可範囲にある対象を資産グラフの最初のノードにする。
-    /// オペレーターの宣言であって実機の観測ではないので、知識の状態は HYPOTHESIS から始める。
+    /// Make the scope's targets the first nodes of the asset graph. They are the operator's declaration,
+    /// not an observation of the device, so their knowledge state starts at HYPOTHESIS.
     fn seed_assets(&self, run_id: &str) -> Result<()> {
         for asset_id in self.scope.asset_ids() {
             let exists = self.store.query_one("SELECT asset_id FROM assets WHERE asset_id = ?1", &[&asset_id])?.is_some();
@@ -440,11 +423,11 @@ impl Kernel {
 
     pub fn run_stop(&self, run_id: &str, why: &str, by: &str) -> Result<()> {
         let _admission = self.admission.lock().unwrap();
-        let run = self.store.query_one("SELECT status FROM runs WHERE run_id = ?1", &[&run_id])?.ok_or_else(|| anyhow!("実行 {run_id} はない"))?;
+        let run = self.store.query_one("SELECT status FROM runs WHERE run_id = ?1", &[&run_id])?.ok_or_else(|| anyhow!("no such run: {run_id}"))?;
         if run["status"] != "running" {
             return Ok(());
         }
-        // 先に権限を失効させ、新しい操作が始まらないようにしてから閉じる。
+        // Revoke the grants first so that no new operation starts, then close the run.
         for g in self.store.query("SELECT grant_id FROM grants WHERE run_id = ?1 AND revoked = 0", &[&run_id])? {
             self.revoke_grant_locked(g["grant_id"].as_str().unwrap_or(""), &format!("run_stopped: {why}"))?;
         }
@@ -452,21 +435,21 @@ impl Kernel {
         Ok(())
     }
 
-    // ---------- 権限(grant) ----------
+    // ---------- Grants ----------
 
-    /// 権限を発行する。返り値は (権限 ID, 秘密の文字列)。秘密は記録に残さず、ハッシュだけを残す。
+    /// Issue a grant. Returns (grant ID, secret string). The secret is not recorded; only its hash is.
     pub fn issue_grant(&self, spec: GrantSpec) -> Result<(String, String)> {
         for a in &spec.asset_ids {
             if !self.asset_in_scope(a) {
-                bail!("資産 {a} は許可範囲の外なので権限を発行できない");
+                bail!("asset {a} is out of scope; no grant can be issued for it");
             }
         }
         for op in &spec.allowed_ops {
             if self.caps.get(op).is_none() {
-                bail!("知らない操作 {op} には権限を発行できない");
+                bail!("no grant can be issued for unknown operation {op}");
             }
         }
-        // 権限の上限は、許可範囲の上限を超えられない。
+        // A grant's ceiling cannot exceed the scope's ceiling.
         let max_effect = spec.max_effect.min(self.scope.max_effect);
         let grant_id = util::new_id("grant");
         let token = util::new_token();
@@ -499,9 +482,9 @@ impl Kernel {
         self.revoke_grant_locked(grant_id, why)
     }
 
-    /// admission を持つ呼び出し元だけが使う。
+    /// Only for callers that hold admission.
     fn revoke_grant_locked(&self, grant_id: &str, why: &str) -> Result<()> {
-        // 記録の書き込みに失敗しても、進行中の操作には停止を伝える。
+        // Even if writing the record fails, tell operations in flight to stop.
         if let Some(flags) = self.in_flight_cancels.lock().unwrap().remove(grant_id) {
             for flag in flags.into_iter().filter_map(|f| f.upgrade()) {
                 flag.store(true, Ordering::SeqCst);
@@ -516,8 +499,7 @@ impl Kernel {
         Ok(())
     }
 
-    /// 仕事の権限をすべて失効させ、進行中の操作に取り消しを伝える。
-    /// 失効のあとに新しい操作は始まらない(設計書 5.2)。
+    /// Revoke all grants of a job and cancel its operations in flight. No new operation starts afterwards.
     pub fn revoke_job(&self, job_id: &str, why: &str) -> Result<()> {
         for g in self.store.query("SELECT grant_id FROM grants WHERE job_id = ?1 AND revoked = 0", &[&job_id])? {
             self.revoke_grant(g["grant_id"].as_str().unwrap_or(""), why)?;
@@ -551,7 +533,6 @@ impl Kernel {
     pub fn load_grant(&self, token: &str) -> Option<Grant> {
         let digest = util::sha256_hex(token.as_bytes());
         let r = self.store.query_one("SELECT * FROM grants WHERE token_sha256 = ?1", &[&digest]).ok().flatten()?;
-        // ハッシュの照合は定数時間で行う。
         if !util::ct_eq(r["token_sha256"].as_str()?.as_bytes(), digest.as_bytes()) {
             return None;
         }
@@ -574,40 +555,40 @@ impl Kernel {
         })
     }
 
-    /// 権限が今も有効かを確かめる。無効なら拒否の理由を返す。
+    /// The refusal for a grant that cannot be used (revoked, expired, exhausted, run or job ended), if any.
     pub fn grant_problem(&self, g: &Grant) -> Option<Refusal> {
         if g.revoked {
-            return Some(Refusal::new(reason::GRANT_INVALID, format!("権限は失効している({})", g.revoke_reason.as_deref().unwrap_or("理由なし"))));
+            return Some(Refusal::new(reason::GRANT_INVALID, format!("the grant has been revoked ({})", g.revoke_reason.as_deref().unwrap_or("no reason given"))));
         }
-        // 期限は単調時計で測る。起動をまたいだ権限は無効。
+        // The expiry is measured with the monotonic clock. A grant from before a reboot is invalid.
         if g.boot_id != util::boot_id() || util::mono_ns() >= g.expires_mono_ns {
-            return Some(Refusal::new(reason::GRANT_EXPIRED, "権限の期限が切れている"));
+            return Some(Refusal::new(reason::GRANT_EXPIRED, "the grant has expired"));
         }
         if g.used >= g.usage_limit {
-            return Some(Refusal::new(reason::GRANT_EXHAUSTED, format!("権限の使用回数の上限 {} に達した", g.usage_limit)));
+            return Some(Refusal::new(reason::GRANT_EXHAUSTED, format!("the grant's usage limit of {} has been reached", g.usage_limit)));
         }
         if let Some(run_id) = &g.run_id {
             let running = self.store.query_one("SELECT status FROM runs WHERE run_id = ?1", &[run_id]).ok().flatten().map(|r| r["status"] == "running");
             if running != Some(true) {
-                return Some(Refusal::new(reason::RUN_NOT_ACTIVE, "実行が終了している"));
+                return Some(Refusal::new(reason::RUN_NOT_ACTIVE, "the run has ended"));
             }
         }
         if let Some(job_id) = &g.job_id {
             let status = self.store.query_one("SELECT status FROM jobs WHERE job_id = ?1", &[job_id]).ok().flatten();
             if status.map(|r| r["status"] != job_status::RUNNING).unwrap_or(true) {
-                return Some(Refusal::new(reason::GRANT_INVALID, "この権限の仕事は実行中ではない"));
+                return Some(Refusal::new(reason::GRANT_INVALID, "the job of this grant is not running"));
             }
         }
         None
     }
 
-    /// 資産が許可範囲にあるか。モデルが提案した下位の資産(`親#名前`)は、親で判定する。
+    /// Whether an asset is in scope. A sub-asset proposed by a model (`parent#name`) is judged by its parent.
     pub fn asset_in_scope(&self, asset_id: &str) -> bool {
         let root = asset_id.split('#').next().unwrap_or(asset_id);
         self.scope.has_asset(root)
     }
 
-    // ---------- 強制の 7 ステップ ----------
+    // ---------- The seven enforcement steps ----------
 
     fn refuse(&self, cx: &CallCtx, r: Refusal) -> Value {
         let enforce_us = cx.t0.elapsed().as_micros() as i64;
@@ -630,7 +611,7 @@ impl Kernel {
         );
         let mut allowed = self.scope.allowed_summary();
         if let Some(g) = g {
-            // この仕事に許されている範囲も添える。モデルが当て推量せずに計画を立て直せるようにする。
+            // Also attach what this job is allowed, so the model can re-plan without guessing.
             allowed["granted_operations"] = json!(g.allowed_ops);
             allowed["granted_assets"] = json!(g.asset_ids);
             allowed["granted_max_effect"] = json!(g.max_effect.as_str());
@@ -653,7 +634,7 @@ impl Kernel {
     fn approval_for(&self, capability: &str, checked: &Checked) -> Result<Option<String>, Refusal> {
         match checked.effect.gate() {
             Gate::Auto => Ok(None),
-            Gate::Forbidden => Err(Refusal::new(reason::FORBIDDEN_EFFECT, "不可逆・破壊的な操作は実行しない")),
+            Gate::Forbidden => Err(Refusal::new(reason::FORBIDDEN_EFFECT, "irreversible or destructive operations are never executed")),
             Gate::Approval | Gate::IndividualApproval => {
                 let used = |id: &str| -> u32 {
                     self.store.scalar_i64("SELECT used FROM approvals_used WHERE approval_id = ?1", &[&id])
@@ -665,7 +646,7 @@ impl Kernel {
                     .map(|a| Some(a.id.clone()))
                     .ok_or_else(|| Refusal::new(
                         reason::APPROVAL_REQUIRED,
-                        format!("副作用 {} の操作には人間の事前承認が要る(操作 {capability}、対象 {})", checked.effect, checked.asset_id),
+                        format!("an operation with effect {} needs prior approval by a human (operation {capability}, target {})", checked.effect, checked.asset_id),
                     ))
             }
         }
@@ -675,40 +656,40 @@ impl Kernel {
         if let Some(dev) = &checked.device_id {
             let st = self.device_state(dev);
             if st == device_state::QUARANTINED || (st == device_state::NEEDS_RECHECK && checked.effect.changes_state()) {
-                return Err(Refusal::new(reason::DEVICE_QUARANTINED, format!("機材 {dev} は状態 {st}。人間による確認が要る")));
+                return Err(Refusal::new(reason::DEVICE_QUARANTINED, format!("device {dev} is in state {st}; a human must check it")));
             }
         }
         Ok(())
     }
 
-    /// capability を 1 回呼ぶ。対象に届く経路はここだけ。
+    /// Call a capability once. This is the only path that reaches a target.
     pub fn invoke(self: &Arc<Self>, token: &str, capability: &str, args: &Value, corr: Option<&str>) -> Value {
         let mut cx = CallCtx { call_id: util::new_id("call"), capability, args, corr, grant: None, effect: None, asset_id: None, t0: Instant::now() };
 
-        // 1. 入力を検証: 権限と、capability のスキーマ。
+        // 1. Validate the input: the grant and the capability's schema.
         let Some(grant) = self.load_grant(token) else {
-            return self.refuse(&cx, Refusal::new(reason::GRANT_INVALID, "権限が確認できない"));
+            return self.refuse(&cx, Refusal::new(reason::GRANT_INVALID, "the grant could not be verified"));
         };
         cx.grant = Some(grant.clone());
         if let Some(r) = self.grant_problem(&grant) {
             return self.refuse(&cx, r);
         }
         let Some(entry) = self.caps.get(capability) else {
-            return self.refuse(&cx, Refusal::new(reason::UNKNOWN_CAPABILITY, format!("capability {capability} はこのビルドにない")));
+            return self.refuse(&cx, Refusal::new(reason::UNKNOWN_CAPABILITY, format!("capability {capability} is not in this build")));
         };
         cx.effect = Some(entry.cap.effect());
         if let Some(why) = &entry.disabled {
             return self.refuse(&cx, Refusal::new(reason::CAPABILITY_DISABLED, why.clone()));
         }
         if !grant.allowed_ops.iter().any(|o| o == capability) {
-            return self.refuse(&cx, Refusal::new(reason::OPERATION_NOT_GRANTED, format!("この権限では {capability} を使えない")));
+            return self.refuse(&cx, Refusal::new(reason::OPERATION_NOT_GRANTED, format!("this grant does not allow {capability}")));
         }
         let valid = match entry.cap.schema().validate(args) {
             Ok(v) => v,
             Err(e) => return self.refuse(&cx, Refusal::new(reason::SCHEMA_VIOLATION, e)),
         };
 
-        // 2. 対象を照合: 対象を指す引数が許可範囲の中にあること。
+        // 2. Match the target: the arguments that name a target must be inside the scope.
         let env = CheckEnv { scope: &self.scope, devices: &self.devices, store: &self.store };
         let checked = match entry.cap.check(&valid, &env) {
             Ok(c) => c,
@@ -720,39 +701,38 @@ impl Kernel {
             return self.refuse(&cx, Refusal::out_of_scope(format!("asset {} is not in the scope", checked.asset_id)));
         }
         if !grant.asset_ids.iter().any(|a| *a == checked.asset_id) {
-            return self.refuse(&cx, Refusal::new(reason::ASSET_NOT_GRANTED, format!("この権限は資産 {} を対象にしていない", checked.asset_id)));
+            return self.refuse(&cx, Refusal::new(reason::ASSET_NOT_GRANTED, format!("this grant does not cover asset {}", checked.asset_id)));
         }
         if let Err(e) = check_arg_constraints(capability, &checked.args, &grant.arg_constraints) {
             return self.refuse(&cx, Refusal::new(reason::ARGUMENT_OUT_OF_RANGE, e));
         }
 
-        // 3. ラベルを判定: 実際の副作用を、許可範囲と権限の上限に照らす。
+        // 3. Decide the label: compare the actual effect with the ceilings of the scope and of the grant.
         if checked.effect > self.scope.max_effect {
-            return self.refuse(&cx, Refusal::new(reason::EFFECT_EXCEEDS_LIMIT, format!("副作用 {} は許可範囲の上限 {} を超える", checked.effect, self.scope.max_effect)));
+            return self.refuse(&cx, Refusal::new(reason::EFFECT_EXCEEDS_LIMIT, format!("effect {} exceeds the scope's ceiling {}", checked.effect, self.scope.max_effect)));
         }
         if checked.effect > grant.max_effect {
-            return self.refuse(&cx, Refusal::new(reason::EFFECT_EXCEEDS_LIMIT, format!("副作用 {} はこの権限の上限 {} を超える", checked.effect, grant.max_effect)));
+            return self.refuse(&cx, Refusal::new(reason::EFFECT_EXCEEDS_LIMIT, format!("effect {} exceeds this grant's ceiling {}", checked.effect, grant.max_effect)));
         }
 
-        // 4. 承認と機材状態を確認。待機後にも、意図の記録と同じ排他区間で確認する。
+        // 4. Check approval and device state. Both are checked again under `admission`, together with recording the intent.
         if let Err(r) = self.approval_for(capability, &checked) {
             return self.refuse(&cx, r);
         }
         if let Err(r) = self.check_device_state(&checked) {
             return self.refuse(&cx, r);
         }
-        // ストレージ不足は明示的に検出して断る。
         if checked.effect.touches_target() {
             match util::free_bytes(&self.cfg.data_dir) {
                 Ok(free) if free < self.cfg.min_free_bytes => {
                     let _ = self.emit(NewEvent::new("kernel", "storage.low", json!({"free_bytes": free, "min_free_bytes": self.cfg.min_free_bytes})).run(grant.run_id.as_deref()));
-                    return self.refuse(&cx, Refusal::new(reason::STORAGE_LOW, format!("空き容量が足りない(残り {free} バイト)")));
+                    return self.refuse(&cx, Refusal::new(reason::STORAGE_LOW, format!("not enough free space ({free} bytes left)")));
                 }
                 _ => {}
             }
         }
 
-        // 5. 実行。実機に触れる前に意図を永続化する。
+        // 5. Execute. Persist the intent before touching the device.
         let enforce_us = cx.t0.elapsed().as_micros() as i64;
         self.record_enforce(enforce_us as f64);
         let cancel = self.cancel_flag(grant.job_id.as_deref());
@@ -763,18 +743,18 @@ impl Kernel {
         let (grant_id, cancel2, corr2) = (grant.grant_id.clone(), cancel.clone(), cx.corr.unwrap_or(&cx.call_id).to_string());
         let token2 = token.to_string();
         std::thread::spawn(move || {
-            // 機材は排他で使う。待っている間に権限が失効していたら、始めずに終わる。
+            // Devices are used exclusively. If the grant was revoked while waiting, end without starting.
             let _dev_guard = c2.device_id.as_deref().and_then(|d| k.devices.lock(d));
             let admission = k.admission.lock().unwrap();
             let problem = k.load_grant(&token2)
                 .map(|g| k.grant_problem(&g))
-                .unwrap_or_else(|| Some(Refusal::new(reason::GRANT_INVALID, "権限が確認できない")));
+                .unwrap_or_else(|| Some(Refusal::new(reason::GRANT_INVALID, "the grant could not be verified")));
             if let Some(r) = problem {
                 let _ = tx.send(CallResult::Refused(r));
                 return;
             }
             if cancel2.load(Ordering::SeqCst) {
-                let _ = tx.send(CallResult::Refused(Refusal::new(reason::GRANT_INVALID, "取り消されたので実行を始めなかった")));
+                let _ = tx.send(CallResult::Refused(Refusal::new(reason::GRANT_INVALID, "cancelled, so the execution was not started")));
                 return;
             }
             let approval_id = match k.approval_for(&cap_name, &c2) {
@@ -804,19 +784,19 @@ impl Kernel {
                 .corr(&corr2),
             );
             if let Err(e) = intent {
-                // 意図を残せないなら実行しない。
-                let _ = tx.send(CallResult::Refused(Refusal::new(reason::GRANT_INVALID, format!("意図を記録できなかった: {e:#}"))));
+                // If the intent cannot be recorded, do not execute.
+                let _ = tx.send(CallResult::Refused(Refusal::new(reason::GRANT_INVALID, format!("could not record the intent: {e:#}"))));
                 return;
             }
-            // call.intent が承認・権限の使用回数を更新してから、次の操作を受け付ける。
+            // Accept the next operation only after call.intent has updated the approval and the grant's usage count.
             drop(admission);
-            let entry = k.caps.get(&cap_name).expect("登録済みの capability");
+            let entry = k.caps.get(&cap_name).expect("a registered capability");
             let ctx = ExecCtx { store: &k.store, devices: &k.devices, scope: &k.scope, call_id: &call_id, run_id: run_id.as_deref(), job_id: job_id.as_deref(), cancel: cancel2 };
             let out = entry.cap.execute(&c2, &ctx);
             let _ = tx.send(CallResult::Finished(out));
         });
 
-        // 実行関数が制限時間を守らない場合に備えて、核の側でも待ち時間に上限を置く。
+        // The kernel bounds its own wait in case an execute function does not keep its time limit.
         let limit = Duration::from_millis(checked.time_limit_ms.max(0) as u64) + EXEC_GRACE;
         let (result, hard_timeout) = match rx.recv_timeout(limit) {
             Ok(CallResult::Refused(r)) => return self.refuse(&cx, r),
@@ -824,19 +804,19 @@ impl Kernel {
             Err(_) => {
                 cancel.store(true, Ordering::SeqCst);
                 if let Some(dev) = &checked.device_id {
-                    self.stop_device(dev, &format!("{} が制限時間を超えた", cx.call_id));
+                    self.stop_device(dev, &format!("{} exceeded its time limit", cx.call_id));
                 }
                 match rx.recv_timeout(Duration::from_secs(5)) {
                     Ok(CallResult::Refused(r)) => return self.refuse(&cx, r),
-                    Ok(CallResult::Finished(r)) => (r.and_then(|_| Err(anyhow!("制限時間を超えた"))), true),
-                    Err(_) => (Err(anyhow!("制限時間を超え、停止も確認できなかった")), true),
+                    Ok(CallResult::Finished(r)) => (r.and_then(|_| Err(anyhow!("exceeded the time limit"))), true),
+                    Err(_) => (Err(anyhow!("exceeded the time limit, and the stop could not be confirmed")), true),
                 }
             }
         };
         self.finish(&cx, &grant, &checked, result, hard_timeout)
     }
 
-    /// 6. 出力を検証し、7. 記録を書く。
+    /// 6. Validate the output, and 7. write the record.
     fn finish(&self, cx: &CallCtx, grant: &Grant, c: &Checked, result: Result<Output>, hard_timeout: bool) -> Value {
         let (run, job) = (grant.run_id.as_deref(), grant.job_id.as_deref());
         let corr = cx.corr.unwrap_or(&cx.call_id);
@@ -856,15 +836,15 @@ impl Kernel {
             Err(e) if hard_timeout => return fail("timeout", reason::TIMEOUT, format!("{e:#}")),
             Err(e) => return fail("failed", "execution_error", format!("{e:#}")),
         };
-        // 6. 出力を検証: 要約はオブジェクトで、上限以内であること。
+        // 6. Validate the output: the summary must be an object and within the limit.
         let summary_len = out.summary.to_string().len();
         if !out.summary.is_object() || summary_len > MAX_SUMMARY_BYTES {
             for r in &out.records {
                 std::fs::remove_file(&r.path).ok();
             }
-            return fail("failed", "output_violation", format!("出力が決まりに合わない(オブジェクトでない、または {summary_len} バイトで上限超過)"));
+            return fail("failed", "output_violation", format!("the output breaks the rules (not an object, or {summary_len} bytes exceeds the limit)"));
         }
-        // 生データを記録層へ移す。モデルに返すのは ID とハッシュだけ。
+        // Move the raw data into the record layer. Only IDs and hashes go back to the model.
         let mut refs = Vec::new();
         for r in out.records {
             let (sha, size) = match self.store.put_file(&r.path) {
@@ -894,7 +874,7 @@ impl Kernel {
                              "dropped": r.dropped, "truncated": r.truncated}));
         }
         let record_ids: Vec<Value> = refs.iter().map(|r| r["record_id"].clone()).collect();
-        // 7. 記録を書く。
+        // 7. Write the record.
         let written = self.emit(
             NewEvent::new(
                 "kernel",
@@ -910,14 +890,14 @@ impl Kernel {
             return json!({"decision": "failed", "call_id": cx.call_id, "reason": "outcome_not_recorded", "detail": format!("{e:#}")});
         }
         if touches {
-            // 実機から事実が返ったので、資産を「観測済み」に進める。根拠はこの呼び出し。
+            // A fact came back from the device, so the asset advances to "observed". The evidence is this call.
             let _ = self.asset_observed(&c.asset_id, &cx.call_id, run);
         }
         json!({"decision": "executed", "call_id": cx.call_id, "effect": c.effect.as_str(), "asset_id": c.asset_id,
                "result": out.summary, "records": refs})
     }
 
-    /// 資産の知識の状態を HYPOTHESIS から OBSERVED に進める。モデルの推測では進めない。
+    /// Advance an asset's knowledge state from HYPOTHESIS to OBSERVED. A model's guess does not advance it.
     fn asset_observed(&self, asset_id: &str, call_id: &str, run: Option<&str>) -> Result<()> {
         let Some(a) = self.store.query_one("SELECT * FROM assets WHERE asset_id = ?1", &[&asset_id])? else { return Ok(()) };
         if a["knowledge_state"] != knowledge::HYPOTHESIS {
@@ -941,12 +921,12 @@ impl Kernel {
         Ok(())
     }
 
-    // ---------- 排他リース ----------
+    // ---------- Exclusive leases ----------
 
-    /// 実機の排他リースを取る。取れなければ false(設計書 5.2)。
+    /// Take the exclusive lease of a device. Returns false if it cannot be taken.
     pub fn lease_acquire(&self, key: &str, job_id: &str, purpose: &str, run: Option<&str>) -> Result<bool> {
-        // 確かめてから取るまでを直列にする。同じ対象の検証が 2 つ同時に待っていて、
-        // 空いた瞬間に両方が取ってしまうと、互いの試行が混ざって判定を誤る。
+        // Check and take are serialized: if two verifications of one target both took the lease the moment
+        // it is free, their trials would mix and the verdict would be wrong.
         let _one = self.lease_lock.lock().unwrap_or_else(|e| e.into_inner());
         if self.store.query_one("SELECT job_id FROM leases WHERE lease_key = ?1", &[&key])?.is_some() {
             return Ok(false);
@@ -955,7 +935,7 @@ impl Kernel {
         Ok(true)
     }
 
-    /// リースを返し、占有していた時間を記録する。モデルの応答を待っていた時間も含む。
+    /// Return a lease and record how long it was held, including time spent waiting for model responses.
     pub fn lease_release(&self, key: &str, run: Option<&str>) -> Result<i64> {
         let Some(l) = self.store.query_one("SELECT job_id, purpose, acquired_mono_ns FROM leases WHERE lease_key = ?1", &[&key])? else {
             return Ok(0);
@@ -969,7 +949,7 @@ impl Kernel {
         Ok(held)
     }
 
-    /// 人間向けの状態の要約。
+    /// A summary of the state for humans.
     pub fn status(&self) -> Value {
         let devices: Vec<Value> = self
             .devices

@@ -1,9 +1,7 @@
-//! capability(型付きの道具)の定義。
+//! Definition of a capability (a typed tool).
 //!
-//! 用語: Arsenal 資料の「ケイパビリティ」はこの `Capability`(道具の定義)にあたる。
-//! 設計書 6.1 の「capability」(仕事ごとに発行され、終了で失効する権限)は `grant` モジュールが持つ。
-//!
-//! 副作用ラベル(`effect`)に既定値はない。実装を書かなければコンパイルが通らない。
+//! A `Capability` is the definition of a tool. The authority to use one (issued per job, expiring when the job ends) is a grant.
+//! There is no default for the effect label (`effect`): the code does not compile unless it is written.
 
 use crate::drivers::DeviceRegistry;
 use crate::effect::Effect;
@@ -15,31 +13,29 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
-/// 検査を通った呼び出し。実行関数はこれだけを受け取る。
+/// A call that passed the checks. The execute function receives only this.
 #[derive(Debug, Clone)]
 pub struct Checked {
-    /// 正規化済みの引数。
     pub args: Map<String, Value>,
-    /// 許可範囲と照合済みの対象資産。
+    /// The target asset, already matched against the scope.
     pub asset_id: String,
-    /// 引数から決まる、この呼び出しの実際の副作用。
+    /// The actual effect of this call, decided from its arguments.
     pub effect: Effect,
-    /// 使う機材。排他で使う。
+    /// The device to use. Used exclusively.
     pub device_id: Option<String>,
-    /// 実行の制限時間(許可範囲から決まる)。
+    /// Time limit for the execution (decided from the scope).
     pub time_limit_ms: i64,
-    /// 取得サイズの上限(許可範囲から決まる)。
+    /// Upper limit on the capture size (decided from the scope).
     pub size_limit: u64,
 }
 
-/// 拒否。理由は構造化してモデルに返し、計画を立て直せるようにする(Arsenal 資料 p.12)。
+/// A refusal. The reason is returned to the model in structured form so it can re-plan.
 #[derive(Debug, Clone)]
 pub struct Refusal {
     pub reason: &'static str,
     pub detail: String,
 }
 
-/// 拒否の理由。
 pub mod reason {
     pub const SCHEMA_VIOLATION: &str = "schema_violation";
     pub const TARGET_OUT_OF_SCOPE: &str = "target_out_of_scope";
@@ -71,14 +67,13 @@ impl Refusal {
     }
 }
 
-/// 検査に渡す環境。読み取りだけに使う。
+/// The environment passed to the check. Read-only.
 pub struct CheckEnv<'a> {
     pub scope: &'a Scope,
     pub devices: &'a DeviceRegistry,
     pub store: &'a Store,
 }
 
-/// 実行関数に渡す環境。
 pub struct ExecCtx<'a> {
     pub store: &'a Store,
     pub devices: &'a DeviceRegistry,
@@ -86,58 +81,57 @@ pub struct ExecCtx<'a> {
     pub call_id: &'a str,
     pub run_id: Option<&'a str>,
     pub job_id: Option<&'a str>,
-    /// 立ったら速やかに止める(制限時間の超過、capability の失効、緊急停止)。
+    /// Stop promptly once this is set (time limit exceeded, capability revoked, emergency stop).
     pub cancel: Arc<AtomicBool>,
 }
 
-/// 実行で得た生データ。核が記録層に取り込む。
+/// Raw data obtained by the execution. The kernel takes it into the record layer.
 #[derive(Debug, Clone)]
 pub struct NewRecord {
-    /// 一時ファイル。取り込み後は生データ置き場に移る。
+    /// A temporary file. It moves to the raw data store after ingestion.
     pub path: PathBuf,
     pub media_type: &'static str,
     pub t_start_utc_ns: i64,
     pub t_end_utc_ns: i64,
-    /// 取りこぼした数(分かる場合)。欠落は明示的に記録する。
+    /// Number of items dropped, if known. Losses are recorded explicitly.
     pub dropped: Option<i64>,
-    /// 上限に達して打ち切ったか。
     pub truncated: bool,
     pub meta: Value,
 }
 
-/// 実行結果。モデルに返すのは要約と成果物の ID だけで、生データは返さない。
+/// The result of an execution. Only the summary and the IDs of the artifacts go back to the model, never the raw data.
 #[derive(Debug, Clone, Default)]
 pub struct Output {
     pub summary: Value,
     pub records: Vec<NewRecord>,
-    /// 実機へ実際に操作していた時間。
+    /// Time actually spent operating the device.
     pub active_ms: i64,
 }
 
 pub trait Capability: Send + Sync {
     fn name(&self) -> &'static str;
-    /// 副作用ラベルの下限。引数によっては `check` がより強いラベルを返す。
+    /// Lower bound of the effect label. Depending on the arguments, `check` may return a stronger label.
     fn effect(&self) -> Effect;
     fn description(&self) -> &'static str;
     fn schema(&self) -> Schema;
-    /// 必要な機材の種類。機材がなければ無効になり、理由付きで一覧に出る。
+    /// The kind of device required. Without the device the capability is disabled and listed with the reason.
     fn device_kind(&self) -> Option<&'static str> {
         None
     }
-    /// 裏で使う外部コマンド。見つからなければ無効になる。
+    /// External commands used underneath. The capability is disabled if one is missing.
     fn required_tools(&self) -> &'static [&'static str] {
         &[]
     }
-    /// 対象を指す引数を許可範囲と照合し、副作用と上限を決める。実機には触れない。
+    /// Match the arguments that name the target against the scope, and decide the effect and the limits. Does not touch the device.
     fn check(&self, args: &Map<String, Value>, env: &CheckEnv) -> Result<Checked, Refusal>;
-    /// 実機に触れる唯一の場所。
+    /// The only place that touches the device.
     fn execute(&self, c: &Checked, ctx: &ExecCtx) -> anyhow::Result<Output>;
 }
 
-/// 起動時に決まる capability の一覧。
+/// One capability and whether it is usable.
 pub struct CapEntry {
     pub cap: Box<dyn Capability>,
-    /// 無効の理由。None なら使える。
+    /// Why it is disabled. None means usable.
     pub disabled: Option<String>,
 }
 
@@ -145,10 +139,10 @@ pub struct CapRegistry {
     pub entries: Vec<CapEntry>,
 }
 
-/// PATH から外部コマンドを探す。
+/// Look for an external command in PATH.
 pub fn find_tool(name: &str) -> Option<PathBuf> {
     let mut dirs: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
-    // iw や tcpdump は sbin にあり、非ログインシェルの PATH に入っていないことがある。
+    // iw and tcpdump live in sbin, which may be missing from the PATH of a non-login shell.
     for extra in ["/usr/sbin", "/sbin", "/usr/bin", "/bin", "/usr/local/bin"] {
         let p = PathBuf::from(extra);
         if !dirs.contains(&p) {
@@ -159,24 +153,24 @@ pub fn find_tool(name: &str) -> Option<PathBuf> {
 }
 
 impl CapRegistry {
-    /// 機材と外部コマンドを確かめて、使える capability を決める。
+    /// Check devices and external commands, and decide which capabilities are usable.
     pub fn build(caps: Vec<Box<dyn Capability>>, devices: &DeviceRegistry, scope: &Scope) -> CapRegistry {
         let entries = caps
             .into_iter()
             .map(|cap| {
                 let mut disabled = None;
                 if cap.effect() > scope.max_effect {
-                    disabled = Some(format!("副作用ラベル {} が許可範囲の上限 {} を超える", cap.effect(), scope.max_effect));
+                    disabled = Some(format!("effect label {} exceeds the scope's ceiling {}", cap.effect(), scope.max_effect));
                 } else if let Some(kind) = cap.device_kind() {
                     if devices.of_kind(kind).is_empty() {
-                        disabled = Some(format!("機材がない(種類: {kind})"));
+                        disabled = Some(format!("no device (kind: {kind})"));
                     }
                 }
-                // 模擬の機材(お試し用)は外部コマンドを使わない。
+                // Simulated devices (for the demo) use no external commands.
                 let simulated = cap.device_kind().map(|kind| devices.of_kind(kind).iter().all(|d| d.describe()["simulated"] == serde_json::json!(true))).unwrap_or(false);
                 if disabled.is_none() && !simulated {
                     if let Some(missing) = cap.required_tools().iter().find(|t| find_tool(t).is_none()) {
-                        disabled = Some(format!("外部コマンドがない: {missing}"));
+                        disabled = Some(format!("external command not found: {missing}"));
                     }
                 }
                 CapEntry { cap, disabled }
@@ -189,7 +183,7 @@ impl CapRegistry {
         self.entries.iter().find(|e| e.cap.name() == name)
     }
 
-    /// モデルに見せる道具の一覧。`allowed` にある、有効なものだけを出す。
+    /// The tool list shown to the model: only those in `allowed` that are enabled.
     pub fn tool_list(&self, allowed: &[String]) -> Vec<Value> {
         self.entries
             .iter()
@@ -197,14 +191,14 @@ impl CapRegistry {
             .map(|e| {
                 serde_json::json!({
                     "name": e.cap.name(),
-                    "description": format!("{}(副作用: {})", e.cap.description(), e.cap.effect()),
+                    "description": format!("{} (effect: {})", e.cap.description(), e.cap.effect()),
                     "input_schema": e.cap.schema().json_schema(),
                 })
             })
             .collect()
     }
 
-    /// 人間向けの一覧。無効なものも理由付きで出す。
+    /// The list for humans. Disabled ones are shown too, with the reason.
     pub fn describe(&self) -> Vec<Value> {
         self.entries
             .iter()

@@ -1,6 +1,6 @@
 #!/bin/sh
-# Yatimata を止める。核は止まる前に機材を元の状態に戻す。
-# YATI_PROJECT / YATI_CONFIG を付けて起動したときは、同じ値を付けて呼ぶ。
+# Stop Yatimata. Before it stops, the kernel puts the devices back the way they were.
+# If you started with YATI_PROJECT / YATI_CONFIG, pass the same values here.
 set -u
 cd "$(dirname "$0")/.."
 ROOT=$(pwd)
@@ -13,14 +13,19 @@ CFGDIR=$(cd "$(dirname "$CFG")" 2>/dev/null && pwd) || CFGDIR="$ROOT/config"
 case "$CFGDIR" in */config) BASE=$(dirname "$CFGDIR") ;; *) BASE=$CFGDIR ;; esac
 RUN="$BASE/run"
 UNIT="${YATI_UNIT:-yatimata}"
-for unit in "$UNIT-watchdog" "$UNIT-gateway" "$UNIT-daemon"; do
+for unit in "$UNIT-monitor" "$UNIT-watchdog" "$UNIT-gateway" "$UNIT-daemon"; do
     if systemctl is-active --quiet "$unit"; then
-        sudo -n systemctl stop "$unit" && echo "$unit: 止めた"
+        sudo -n systemctl stop "$unit" && echo "$unit: stopped"
     fi
 done
-for name in console oracle; do
+NAMES="console oracle"
+for name in $NAMES; do
     if [ -f "$RUN/$name.pid" ]; then
-        kill "$(cat "$RUN/$name.pid")" 2>/dev/null && echo "$name: 止めた"
+        pid=$(cat "$RUN/$name.pid")
+        kill "$pid" 2>/dev/null && echo "$name: stopped"
+        # Wait a moment for it to exit (after an immediate restart the listening port may still be taken).
+        i=0
+        while kill -0 "$pid" 2>/dev/null && [ $i -lt 30 ]; do sleep 0.1; i=$((i + 1)); done
         rm -f "$RUN/$name.pid"
     fi
 done

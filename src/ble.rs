@@ -1,37 +1,35 @@
-//! BLE の広告パケットを、HackRF の IQ から読む(受信専用)。
+//! Read BLE advertising packets from HackRF IQ (receive-only).
 //!
-//! 広告チャンネル(37 / 38 / 39 = 2402 / 2426 / 2480 MHz)は 1 Mbps の GFSK。
-//! 周波数の変化(位相の差分)を取り、決まった並び(アクセスアドレス)を探し、
-//! ホワイトニングを外して CRC が合ったものだけを返す。CRC が合わないものは雑音として捨てる。
-//!
-//! ここは計算だけで、機材には触れない。返すのは見出し(種類・アドレス・名前・強さ)で、
-//! 本体のデータは返さない。
+//! The advertising channels (37 / 38 / 39 = 2402 / 2426 / 2480 MHz) carry 1 Mbps GFSK.
+//! Take the frequency change (phase difference), look for the fixed pattern (the access address),
+//! undo the whitening and return only packets whose CRC matches. Anything else is discarded as noise.
+//! This module only computes; it never touches a device. It returns headlines, not the payload.
 
 use crate::util;
 
-/// 広告チャンネルで共通のアクセスアドレス。
+/// Access address shared by the advertising channels.
 pub const ACCESS_ADDRESS: u32 = 0x8E89_BED6;
-/// 相手が名乗る名前の上限(文字数)。
+/// Upper limit (characters) for the name a peer announces.
 const MAX_NAME_CHARS: usize = 32;
 
-/// 広告チャンネルの番号と中心周波数(MHz)。
+/// Advertising channel numbers and their center frequencies (MHz).
 pub const ADV_CHANNELS: [(u8, u32); 3] = [(37, 2402), (38, 2426), (39, 2480)];
 
-/// 読めた広告 1 つ。
+/// One advertisement that was read.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Adv {
     pub channel: u8,
-    /// PDU の種類(0 = ADV_IND など)。
+    /// PDU type (0 = ADV_IND, ...).
     pub pdu_type: u8,
-    /// 広告している側のアドレス。拡張広告のように、この層に無いものは None。
+    /// Address of the advertiser. None when it is not in this layer, as with extended advertising.
     pub addr: Option<String>,
-    /// アドレスがランダム(true)か公開(false)か。
+    /// Whether the address is random (true) or public (false).
     pub addr_random: bool,
-    /// 相手が名乗っている名前。切り詰めて制御文字を落としてある。
+    /// The name the peer announces. Truncated, control characters dropped.
     pub name: Option<String>,
-    /// パケットのあいだの平均電力(フルスケール比、dB)。絶対値(dBm)ではない。
+    /// Mean power during the packet (relative to full scale, dB). Not an absolute value (dBm).
     pub power_dbfs: f32,
-    /// 本体の長さ(バイト)。
+    /// Payload length (bytes).
     pub len: usize,
 }
 
@@ -49,7 +47,7 @@ pub fn pdu_name(t: u8) -> &'static str {
     }
 }
 
-/// ホワイトニング(x^7 + x^4 + 1)。かけるのも外すのも同じ操作。
+/// Whitening (x^7 + x^4 + 1). Applying and removing it are the same operation.
 pub fn whiten(data: &mut [u8], channel: u8) {
     let mut lfsr = channel.reverse_bits() | 2;
     for b in data.iter_mut() {
@@ -63,7 +61,7 @@ pub fn whiten(data: &mut [u8], channel: u8) {
     }
 }
 
-/// 広告チャンネルの CRC(24 ビット、初期値 0x555555)。送る順の 3 バイトで返す。
+/// CRC of the advertising channels (24 bits, initial value 0x555555). Returned as 3 bytes in transmission order.
 pub fn crc24(data: &[u8]) -> [u8; 3] {
     let mut c = [0x55u8; 3];
     for &byte in data {
@@ -90,11 +88,11 @@ pub fn crc24(data: &[u8]) -> [u8; 3] {
 }
 
 fn addr_string(b: &[u8]) -> String {
-    // 空中では下位バイトが先。
+    // On air, the least significant byte comes first.
     b.iter().rev().map(|x| format!("{x:02X}")).collect::<Vec<_>>().join(":")
 }
 
-/// 広告データ(長さ・種類・中身の並び)から名前を探す。
+/// Find the name in the advertising data (a sequence of length, type, content).
 fn name_from_ad(mut ad: &[u8]) -> Option<String> {
     while ad.len() >= 2 {
         let l = ad[0] as usize;
@@ -113,28 +111,28 @@ fn name_from_ad(mut ad: &[u8]) -> Option<String> {
     None
 }
 
-/// ホワイトニングを外した PDU(ヘッダ 2 バイト + 本体)から見出しを作る。
+/// Build the headline from a de-whitened PDU (2 header bytes + payload).
 fn headline(pdu: &[u8], channel: u8, power_dbfs: f32) -> Adv {
     let pdu_type = pdu[0] & 0x0f;
     let body = &pdu[2..];
     let (addr, addr_random, name) = match pdu_type {
         0 | 2 | 4 | 6 if body.len() >= 6 => (Some(addr_string(&body[..6])), pdu[0] & 0x40 != 0, name_from_ad(&body[6..])),
         1 if body.len() >= 6 => (Some(addr_string(&body[..6])), pdu[0] & 0x40 != 0, None),
-        // 走査の要求と接続の要求は、後ろの 6 バイトが広告している側。
+        // In scan requests and connect requests, the last 6 bytes are the advertiser.
         3 | 5 if body.len() >= 12 => (Some(addr_string(&body[6..12])), pdu[0] & 0x80 != 0, None),
         _ => (None, false, None),
     };
     Adv { channel, pdu_type, addr, addr_random, name, power_dbfs, len: body.len() }
 }
 
-/// IQ(符号付き 8 ビット、I と Q の交互)から、CRC の合った広告を取り出す。
-/// `sps` は 1 シンボルあたりのサンプル数(4 Msps なら 4)。
+/// Extract advertisements with a matching CRC from IQ (signed 8-bit, I and Q interleaved).
+/// `sps` is the number of samples per symbol (4 at 4 Msps).
 pub fn demod(iq: &[u8], sps: usize, channel: u8) -> Vec<Adv> {
     let n = iq.len() / 2;
     if sps < 2 || n < sps * 80 {
         return Vec::new();
     }
-    // 直流分(受信機の中心に出る偽の成分)を引く。
+    // Subtract the DC component (the spurious signal at the receiver's center).
     let (mut mi, mut mq) = (0f64, 0f64);
     for k in 0..n {
         mi += iq[2 * k] as i8 as f64;
@@ -143,7 +141,7 @@ pub fn demod(iq: &[u8], sps: usize, channel: u8) -> Vec<Adv> {
     let (mi, mq) = ((mi / n as f64) as f32, (mq / n as f64) as f32);
     let i: Vec<f32> = (0..n).map(|k| iq[2 * k] as i8 as f32 - mi).collect();
     let q: Vec<f32> = (0..n).map(|k| iq[2 * k + 1] as i8 as f32 - mq).collect();
-    // となりのチャンネルを弱めるため、半シンボルぶんの移動平均をかける。
+    // Apply a moving average of half a symbol to attenuate adjacent channels.
     let w = (sps / 2).max(1);
     let smooth = |x: &[f32]| -> Vec<f32> {
         let mut out = vec![0f32; n];
@@ -158,12 +156,12 @@ pub fn demod(iq: &[u8], sps: usize, channel: u8) -> Vec<Adv> {
         out
     };
     let (fi, fq) = (smooth(&i), smooth(&q));
-    // 周波数の変化 = となり合うサンプルの位相の差。
+    // Frequency change = phase difference between neighboring samples.
     let mut d = vec![0f32; n];
     for k in 1..n {
         d[k] = (fq[k] * fi[k - 1] - fi[k] * fq[k - 1]).atan2(fi[k] * fi[k - 1] + fq[k] * fq[k - 1]);
     }
-    // 電力の累積。パケットの強さを出すのに使う。
+    // Cumulative power, used to report the strength of a packet.
     let mut pw = vec![0f64; n + 1];
     for k in 0..n {
         pw[k + 1] = pw[k] + (i[k] * i[k] + q[k] * q[k]) as f64;
@@ -171,7 +169,7 @@ pub fn demod(iq: &[u8], sps: usize, channel: u8) -> Vec<Adv> {
 
     let mut found: Vec<(usize, Vec<u8>, f32)> = Vec::new();
     for phase in 0..sps {
-        // このずれで 1 シンボルずつ足し合わせ、符号でビットにする。
+        // At this offset, sum over each symbol and turn the sign into a bit.
         let nbits = (n - phase) / sps;
         let bits: Vec<u8> = (0..nbits)
             .map(|b| {
@@ -187,7 +185,7 @@ pub fn demod(iq: &[u8], sps: usize, channel: u8) -> Vec<Adv> {
             if reg != ACCESS_ADDRESS || b < 40 {
                 continue;
             }
-            // アクセスアドレスの直後から。まずヘッダ 2 バイトで長さを知る。
+            // Right after the access address. First learn the length from the 2 header bytes.
             let byte_at = |k: usize| -> Option<u8> {
                 let s = b + k * 8;
                 bits.get(s..s + 8).map(|bs| bs.iter().enumerate().fold(0u8, |a, (j, v)| a | (v << j)))
@@ -196,7 +194,7 @@ pub fn demod(iq: &[u8], sps: usize, channel: u8) -> Vec<Adv> {
             let mut head = [h0, h1];
             whiten(&mut head, channel);
             let len = head[1] as usize;
-            // 従来の広告は本体 6〜37 バイト。拡張広告の入口(種類 7)は 255 まであるが、ここでは 64 までを読む。
+            // Legacy advertising has a payload of 6-37 bytes. The extended advertising entry (type 7) can be up to 255; we read up to 64.
             if len > 64 || (head[0] & 0x0f != 7 && !(6..=37).contains(&len)) {
                 continue;
             }
@@ -214,7 +212,7 @@ pub fn demod(iq: &[u8], sps: usize, channel: u8) -> Vec<Adv> {
             b += total * 8;
         }
     }
-    // 同じパケットが、となりのずれでも読める。位置と中身が同じものは 1 つにする。
+    // The same packet can be read at neighboring offsets too. Entries with the same position and content count once.
     found.sort_by(|a, b| a.0.cmp(&b.0));
     let mut out: Vec<Adv> = Vec::new();
     let mut last: Option<(usize, Vec<u8>)> = None;
@@ -230,8 +228,8 @@ pub fn demod(iq: &[u8], sps: usize, channel: u8) -> Vec<Adv> {
     out
 }
 
-/// 送り側の模擬(試験と、お試しの模擬機材で使う)。PDU を広告パケットにし、位相が連続する FSK の IQ にする。
-/// 実機に送る経路は無く、できるのはバイト列を作ることだけ。
+/// Simulated transmitter (tests and the demo's simulated devices): turns a PDU into an advertising packet as
+/// phase-continuous FSK IQ. There is no path to real hardware; all it can do is build bytes.
 pub fn modulate(pdu: &[u8], channel: u8, sps: usize, amp: f32, offset_hz: f32, rate: f32, seed: &mut u32) -> Vec<u8> {
     let mut body = pdu.to_vec();
     body.extend(crc24(pdu));
@@ -248,7 +246,7 @@ pub fn modulate(pdu: &[u8], channel: u8, sps: usize, amp: f32, offset_hz: f32, r
         out.push((i.round().clamp(-127.0, 127.0) as i8) as u8);
         out.push((q.round().clamp(-127.0, 127.0) as i8) as u8);
     };
-    // 前後は雑音だけ。
+    // Only noise before and after.
     for _ in 0..sps * 60 {
         let (a, b) = (noise(), noise());
         push(a, b, &mut out);
@@ -273,7 +271,7 @@ pub fn modulate(pdu: &[u8], channel: u8, sps: usize, amp: f32, offset_hz: f32, r
     out
 }
 
-/// 名前つきの ADV_IND(アドレスはランダム)の PDU を作る。`addr` は空中の順(下位バイトが先)。
+/// Build the PDU of an ADV_IND with a name (random address). `addr` is in on-air order (least significant byte first).
 pub fn adv_ind(addr: [u8; 6], name: &[u8]) -> Vec<u8> {
     let mut body = addr.to_vec();
     body.extend([2, 0x01, 0x06]);
@@ -318,10 +316,10 @@ mod tests {
         assert!(got[0].addr_random);
         assert_eq!(got[0].pdu_type, 0);
         assert!(got[0].power_dbfs > got[1].power_dbfs);
-        assert!(!got[1].name.as_deref().unwrap().chars().any(char::is_control), "相手が名乗る名前の制御文字は落とす");
-        // チャンネルを取り違えると、ホワイトニングが合わず 1 つも読めない。
+        assert!(!got[1].name.as_deref().unwrap().chars().any(char::is_control), "control characters in the name announced by the peer are dropped");
+        // With the wrong channel the whitening does not match and nothing can be read.
         assert!(demod(&iq, 4, 37).is_empty());
-        // 雑音だけからは何も出ない。
+        // Noise alone yields nothing.
         let mut noise = Vec::new();
         for _ in 0..200_000 {
             seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);

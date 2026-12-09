@@ -1,26 +1,27 @@
-# モデルの割り当て表。役割とモデルの対応は設計に固定せず、ここに分ける。
-# このファイルのハッシュが実行の記録に残る(実験のマニフェスト)。
+# Model manifest: which model plays which role.
+# The hash of this file is recorded with each run (the experiment manifest).
 #
-# いまは Sign in with ChatGPT(ChatGPT プランの利用枠)で OpenAI のモデルを呼ぶ。
-#   ログイン:        sudo bin/yatimata login openai
-#   使えるモデル:    sudo bin/yatimata models openai
-# 認証情報はこのファイルに書かない。secrets/ に置かれ、Model Gateway のプロセスだけが読む。
+# This template calls OpenAI models through Sign in with ChatGPT (your ChatGPT plan).
+#   log in:            sudo bin/yatimata login openai
+#   available models:  sudo bin/yatimata models openai
+# Credentials never go in this file. They live in secrets/ (or keys/) and only the Model Gateway process reads them.
+# The scripted models used by the demo are in demo/config/models.toml.
 
 [roles]
 planner = ["gpt-planner"]
 worker = ["gpt-worker"]
-# 検証役には、発見側(作業役)と別の系統(family)のモデルが選ばれる。
-# いまは同じ提供元の別モデルを別系統として扱っている。提供元まで分けるなら、別の接続先を足すこと。
+# The verifier is always a model from a different family than the finder (the worker).
+# Here a different model from the same provider counts as a different family. To separate providers too, add another endpoint.
 verifier = ["gpt-verifier"]
-# 実行画面のアシスタント。記録を読んで画面を動かすだけで、機器には触れない。
-# この行を消すと、アシスタントはモデルを呼ばず、決まった応答だけで答える。予算は予備の枠(10%)から出る。
+# The console assistant. It only reads records and changes what the console shows; it never touches a device.
+# Delete this line and the assistant never calls a model (it is then unavailable). Its usage comes out of the reserve (10%).
 assistant = ["gpt-assistant"]
 
 [[model]]
 id = "gpt-planner"
 provider = "openai_siwc"
 family = "openai-sol"
-# モデル名は、自分の契約で使えるものに書き換える(「はじめに」の画面からも変えられる)。
+# Use model names available on your plan (the settings page can change them too).
 api_model = "gpt-5.6-sol"
 max_data_class = "restricted"
 
@@ -45,19 +46,19 @@ family = "openai-sol"
 api_model = "gpt-5.6-sol"
 max_data_class = "restricted"
 
-# ---- ほかの接続先の例(設計書 7.1 の割り当て) ----
+# Examples for other providers:
 #
 # [roles]
 # planner = ["claude-mythos-5-2"]
-# worker = ["claude-opus-5-5", "gpt-worker"]     # 仕事ごとに半々で振り分けられる
-# verifier = ["claude-opus-5-5", "gpt-worker"]   # 発見側と別の系統が選ばれる
+# worker = ["claude-opus-5-5", "gpt-worker"]     # jobs are split evenly between them
+# verifier = ["claude-opus-5-5", "gpt-worker"]   # the one from a different family than the finder is picked
 #
 # [[model]]
 # id = "claude-mythos-5-2"
 # provider = "anthropic"
 # family = "anthropic"
 # endpoint = "https://api.anthropic.com/v1/messages"
-# auth_env = "ANTHROPIC_API_KEY"        # 短期トークンを使うなら auth_file と auth_scheme = "bearer"
+# auth_env = "ANTHROPIC_API_KEY"        # for short-lived tokens, use auth_file and auth_scheme = "bearer"
 # max_data_class = "restricted"
 # context_tokens = 1000000
 # max_output_tokens = 16000
@@ -76,18 +77,18 @@ max_data_class = "restricted"
 # price_out_per_mtok = 20.0
 #
 # [[model]]
-# id = "gpt-worker"                      # OpenAI 互換の接続先。api_model に実際のモデル名を書く
+# id = "gpt-worker"                      # an OpenAI-compatible endpoint; put the real model name in api_model
 # provider = "openai_compat"
 # family = "openai"
 # endpoint = "https://api.openai.com/v1/chat/completions"
-# api_model = "<モデル名>"
+# api_model = "<model name>"
 # auth_env = "OPENAI_API_KEY"
 # max_data_class = "restricted"
 #
 # [[model]]
-# id = "local-dgx"                       # DGX Spark 上のローカルモデル。local_only のデータはここにしか行かない
+# id = "local-dgx"                       # a local model on a DGX Spark; local_only data goes nowhere else
 # provider = "openai_compat"
 # family = "local"
-# endpoint = "https://<DGX のホスト>/v1/chat/completions"
-# api_model = "<モデル名>"
+# endpoint = "https://<DGX host>/v1/chat/completions"
+# api_model = "<model name>"
 # max_data_class = "local_only"

@@ -1,11 +1,9 @@
-//! 記録層(設計書 4.3)。
+//! The record layer.
 //!
-//! 正本は追記専用の `events` テーブル。グラフや各テーブルはイベントから作る投影で、
-//! いつでも `rebuild` で作り直せる(イベントソーシング + RDB、SQLite の WAL モード)。
-//! 生データはメタデータと分け、内容のハッシュを名前にしてファイルに置く。
-//!
-//! イベントには連番・スキーマバージョン・相関 ID を付け、前のイベントのハッシュを
-//! 含めて連鎖させる。連番の飛びと書き換えは `verify_chain` で検出できる。
+//! The source of truth is the append-only `events` table (SQLite in WAL mode). The graphs and the other tables are
+//! projections built from the events and can be rebuilt at any time with `rebuild`. Raw data is kept apart from
+//! metadata, in files named by the hash of their content. Each event includes the hash of the previous one;
+//! `verify_chain` detects gaps in the sequence and rewrites.
 
 use crate::util;
 use anyhow::{anyhow, bail, Context, Result};
@@ -18,7 +16,6 @@ use std::sync::Mutex;
 
 pub const SCHEMA_VERSION: i64 = 1;
 
-/// 仕事の状態(設計書 4.1)。
 pub mod job_status {
     pub const PENDING: &str = "pending";
     pub const RUNNING: &str = "running";
@@ -34,7 +31,7 @@ pub mod job_status {
     }
 }
 
-/// 資産の知識の状態(設計書 4.2)。
+/// Knowledge states of an asset.
 pub mod knowledge {
     pub const HYPOTHESIS: &str = "HYPOTHESIS";
     pub const OBSERVED: &str = "OBSERVED";
@@ -48,7 +45,7 @@ pub mod knowledge {
 pub const JOB_EDGE_TYPES: [&str; 4] = ["DEPENDS_ON", "DERIVED_FROM", "RETRY_OF", "CONFLICTS_WITH"];
 pub const ASSET_EDGE_TYPES: [&str; 5] = ["CONTAINS", "CONNECTS_TO", "DEPENDS_ON", "DATA_FLOWS_TO", "EXPOSES"];
 
-/// 再計画の契機になる「意味のあるイベント」(設計書 2.2)。これらはグラフの世代番号を進める。
+/// The events that trigger re-planning. They advance the graph revision.
 fn bumps_revision(kind: &str, payload: &Value) -> bool {
     match kind {
         "run.started" | "asset.upserted" | "asset.edge" | "candidate.submitted" | "verdict.recorded" | "job.created" => true,
@@ -85,7 +82,7 @@ CREATE TRIGGER IF NOT EXISTS events_no_delete BEFORE DELETE ON events
 BEGIN SELECT RAISE(ABORT, 'events is append-only'); END;
 "#;
 
-/// 投影テーブル。名前が `_json` で終わる列は JSON 文字列を持つ。
+/// Projection tables. A column whose name ends in `_json` holds a JSON string.
 const PROJECTION_TABLES: [&str; 17] = [
     "meta",
     "runs",
@@ -185,7 +182,6 @@ CREATE TABLE model_calls (
 CREATE INDEX model_calls_run ON model_calls(run_id);
 "#;
 
-/// 追記するイベント。
 #[derive(Debug, Clone, Default)]
 pub struct NewEvent {
     pub run_id: Option<String>,
@@ -226,7 +222,7 @@ pub struct Store {
     conn: Mutex<Connection>,
     blob_dir: PathBuf,
     boot_id: String,
-    /// イベント 1 件の永続化にかかった時間(マイクロ秒)。直近分だけ持つ(設計書 9 章)。
+    /// Time taken to persist one event (microseconds). Only the most recent ones are kept.
     persist_us: Mutex<Vec<f64>>,
 }
 
@@ -279,16 +275,15 @@ fn jtext(p: &Value, k: &str, default: &str) -> String {
 
 impl Store {
     pub fn open(dir: &Path) -> Result<Store> {
-        std::fs::create_dir_all(dir).with_context(|| format!("データ置き場を作れない: {}", dir.display()))?;
+        std::fs::create_dir_all(dir).with_context(|| format!("cannot create the data directory: {}", dir.display()))?;
         let blob_dir = dir.join("blobs");
         std::fs::create_dir_all(&blob_dir)?;
         std::fs::create_dir_all(dir.join("tmp"))?;
         let conn = Connection::open(dir.join("state.db"))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
-        // 通常のイベントは NORMAL(核が落ちても失われない。電源断では直近の数件を失いうる)。
-        // 状態を変える操作の意図など、電源断でも失ってはならないものは `append_durable` で
-        // コミットごとにディスクへ同期する(設計書 3.3)。SD カードでは同期 1 回に秒単位かかることが
-        // あるので、すべてのイベントで同期すると実機の占有時間を浪費する。
+        // Ordinary events use NORMAL: they survive a kernel crash, but the last few may be lost on power loss.
+        // What must survive a power loss goes through `append_durable`, which syncs at every commit. On an SD card
+        // one sync can take seconds, so syncing every event would waste device occupancy time.
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.busy_timeout(std::time::Duration::from_secs(10))?;
@@ -311,15 +306,15 @@ impl Store {
         self.blob_dir.parent().unwrap().to_path_buf()
     }
 
-    // ---------- 追記 ----------
+    // ---------- Append ----------
 
-    /// イベントを 1 件追記し、同じトランザクションで投影を更新する。返り値は連番。
+    /// Append one event and update the projections in the same transaction. Returns the sequence number.
     pub fn append(&self, ev: NewEvent) -> Result<i64> {
         self.append_with(ev, false)
     }
 
-    /// 追記して、ディスクへの同期まで待つ。電源が落ちても失われない。
-    /// 状態を変える操作の意図、実行の開始と終了、判定結果に使う。
+    /// Append and wait for the sync to disk, so the event survives a power loss
+    /// (intents of state-changing operations, the start and end of a run, verdicts).
     pub fn append_durable(&self, ev: NewEvent) -> Result<i64> {
         self.append_with(ev, true)
     }
@@ -381,9 +376,9 @@ impl Store {
         Ok(seq)
     }
 
-    // ---------- 投影 ----------
+    // ---------- Projections ----------
 
-    /// イベント 1 件を投影に反映する。通常の追記と再生の両方がこの関数だけを通る。
+    /// Apply one event to the projections. Both normal appends and replay go through this function only.
     #[allow(clippy::too_many_arguments)]
     fn apply(
         tx: &Connection,
@@ -633,7 +628,7 @@ impl Store {
                         jtext(p, "record_ids", "[]")
                     ],
                 )?;
-                // 実機へ実際に操作していた時間(Device active time)。
+                // Device active time: time actually spent operating the device.
                 if let (Some(ms), true) = (active, p.get("touches_target").and_then(|v| v.as_bool()).unwrap_or(false)) {
                     tx.execute(
                         "INSERT INTO time_ledger(run_id, job_id, kind, ms, seq) VALUES (?1, ?2, 'device_active', ?3, ?4)",
@@ -703,7 +698,7 @@ impl Store {
             }
             "lease.released" => {
                 tx.execute("DELETE FROM leases WHERE lease_key = ?1", params![sget(p, "lease_key")])?;
-                // 実機を排他占有していた時間(Device occupancy time)。用途ごとに分けて積む。
+                // Device occupancy time: time the device was held exclusively, accumulated per purpose.
                 let purpose = sget(p, "purpose").unwrap_or("explore");
                 tx.execute(
                     "INSERT INTO time_ledger(run_id, job_id, kind, ms, seq) VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -796,7 +791,7 @@ impl Store {
                     params![run_id, job_id, iget(p, "latency_ms").unwrap_or(0), seq],
                 )?;
             }
-            // 投影を持たないイベント(記録だけ残す)。
+            // Events without a projection (kept only as a record).
             _ => {}
         }
         Ok(())
@@ -807,14 +802,14 @@ impl Store {
         Ok(v.parse().unwrap_or(0))
     }
 
-    /// グラフの世代番号。古い計画の書き込みを拒否するのに使う(設計書 2.2)。
+    /// The graph revision. Used to refuse writes from a stale plan.
     pub fn revision(&self) -> Result<i64> {
         Self::revision_of(&self.conn.lock().unwrap())
     }
 
-    // ---------- 読み出し ----------
+    // ---------- Reads ----------
 
-    /// SELECT の結果を JSON の配列にする。`_json` で終わる列は中身を展開し、接尾辞を外す。
+    /// Turn a SELECT result into a JSON array. Columns ending in `_json` are expanded and lose the suffix.
     pub fn query(&self, sql: &str, args: &[&dyn rusqlite::ToSql]) -> Result<Vec<Value>> {
         let conn = self.conn.lock().unwrap();
         Self::query_conn(&conn, sql, args)
@@ -875,9 +870,9 @@ impl Store {
         self.persist_us.lock().unwrap().clone()
     }
 
-    // ---------- 監査 ----------
+    // ---------- Audit ----------
 
-    /// 連番の飛びとハッシュの連鎖を検査する。
+    /// Check for gaps in the sequence and verify the hash chain.
     pub fn verify_chain(&self) -> Result<ChainReport> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
@@ -890,7 +885,7 @@ impl Store {
             let seq: i64 = r.get(0)?;
             let bad = |why: &str| ChainReport { events: count, ok: false, first_bad_seq: Some(seq), problem: Some(why.to_string()) };
             if seq != expect {
-                return Ok(bad(&format!("連番が飛んでいる(期待 {expect}、実際 {seq})")));
+                return Ok(bad(&format!("gap in the sequence (expected {expect}, got {seq})")));
             }
             let (ts, mono): (i64, i64) = (r.get(2)?, r.get(3)?);
             let boot: String = r.get(4)?;
@@ -898,11 +893,11 @@ impl Store {
             let (actor, kind, payload, prev_hash, hash): (String, String, String, String, String) =
                 (r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?);
             if prev_hash != prev {
-                return Ok(bad("前のイベントのハッシュと一致しない"));
+                return Ok(bad("does not match the hash of the previous event"));
             }
             let want = event_hash(&prev, seq, ts, mono, &boot, run.as_deref(), job.as_deref(), corr.as_deref(), &actor, &kind, &payload);
             if want != hash {
-                return Ok(bad("イベントの内容がハッシュと一致しない"));
+                return Ok(bad("the event's content does not match its hash"));
             }
             prev = hash;
             expect += 1;
@@ -911,12 +906,12 @@ impl Store {
         Ok(ChainReport { events: count, ok: true, first_bad_seq: None, problem: None })
     }
 
-    /// 投影の内容を 1 つのハッシュにまとめる。再生の前後で一致すれば状態は整合している。
+    /// Fold the content of the projections into one hash. If it matches before and after a replay, the state is consistent.
     pub fn projection_digest(&self) -> Result<String> {
         let conn = self.conn.lock().unwrap();
         let mut h = Sha256::new();
         for t in PROJECTION_TABLES {
-            // leases は実行中の占有を表す一時的な投影。再生しても同じになるので含める。
+            // leases is a transient projection of current occupancy. It replays to the same content, so it is included.
             let rows = Self::query_conn(&conn, &format!("SELECT * FROM {t} ORDER BY 1, 2"), &[])?;
             h.update(t.as_bytes());
             h.update(serde_json::to_vec(&rows)?);
@@ -924,8 +919,8 @@ impl Store {
         Ok(hex::encode(h.finalize()))
     }
 
-    /// 投影を捨てて、イベントを先頭から再生して作り直す(設計書 3.3)。
-    /// 復元できるのはハーネスの論理状態で、実機の物理状態ではない。
+    /// Discard the projections and rebuild them by replaying the events from the start.
+    /// What is restored is the harness's logical state, not the physical state of the devices.
     pub fn rebuild(&self) -> Result<i64> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -940,7 +935,7 @@ impl Store {
             let mut rows = stmt.query([])?;
             while let Some(r) = rows.next()? {
                 let payload: String = r.get(7)?;
-                let p: Value = serde_json::from_str(&payload).map_err(|e| anyhow!("イベント {} の内容が JSON でない: {e}", r.get::<_, i64>(0).unwrap_or(0)))?;
+                let p: Value = serde_json::from_str(&payload).map_err(|e| anyhow!("the content of event {} is not JSON: {e}", r.get::<_, i64>(0).unwrap_or(0)))?;
                 let (run, job): (Option<String>, Option<String>) = (r.get(4)?, r.get(5)?);
                 let boot: String = r.get(3)?;
                 let kind: String = r.get(6)?;
@@ -952,7 +947,7 @@ impl Store {
         Ok(n)
     }
 
-    // ---------- 生データ ----------
+    // ---------- Raw data ----------
 
     fn blob_path_for(&self, sha: &str) -> PathBuf {
         self.blob_dir.join(&sha[..2]).join(sha)
@@ -960,14 +955,14 @@ impl Store {
 
     pub fn blob_path(&self, sha: &str) -> Result<PathBuf> {
         if sha.len() != 64 || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
-            bail!("ハッシュの形式が不正");
+            bail!("invalid hash format");
         }
         Ok(self.blob_path_for(sha))
     }
 
-    /// 一時ファイルを生データ置き場へ移す。返り値は (SHA-256, サイズ)。
+    /// Move a temporary file into the raw data store. Returns (SHA-256, size).
     pub fn put_file(&self, src: &Path) -> Result<(String, u64)> {
-        let mut f = std::fs::File::open(src).with_context(|| format!("取り込むファイルが開けない: {}", src.display()))?;
+        let mut f = std::fs::File::open(src).with_context(|| format!("cannot open the file to ingest: {}", src.display()))?;
         let mut h = Sha256::new();
         let mut buf = vec![0u8; 1 << 16];
         let mut size = 0u64;
@@ -987,11 +982,11 @@ impl Store {
         if dst.exists() {
             std::fs::remove_file(src).ok();
         } else if std::fs::rename(src, &dst).is_err() {
-            // 別のファイルシステムにある場合は写してから消す。
+            // If it is on a different file system, copy and then delete.
             std::fs::copy(src, &dst)?;
             std::fs::remove_file(src).ok();
         }
-        // 置いた後は読み取り専用にして、うっかり書き換えを防ぐ。
+        // Once placed, make it read-only to prevent accidental rewrites.
         if let Ok(meta) = std::fs::metadata(&dst) {
             let mut perm = meta.permissions();
             perm.set_readonly(true);
@@ -1009,7 +1004,7 @@ impl Store {
         self.put_file(&tmp)
     }
 
-    /// 生データを読み、ハッシュが名前と一致するか確かめる。
+    /// Read raw data and check that its hash matches its name.
     pub fn verify_blob(&self, sha: &str) -> Result<bool> {
         let data = std::fs::read(self.blob_path(sha)?)?;
         Ok(util::sha256_hex(&data) == sha)
@@ -1051,7 +1046,7 @@ pub mod tests {
         }
         assert!(s.verify_chain().unwrap().ok);
         {
-            // トリガーを外して中身を書き換える = 記録層の外からの改ざんを模擬する
+            // Remove the trigger and rewrite the content = simulate tampering from outside the record layer
             let conn = s.conn.lock().unwrap();
             conn.execute_batch("DROP TRIGGER events_no_update; UPDATE events SET payload = '{\"i\":99}' WHERE seq = 3;").unwrap();
         }
@@ -1063,7 +1058,7 @@ pub mod tests {
             conn.execute_batch("DROP TRIGGER events_no_delete; DELETE FROM events WHERE seq = 2;").unwrap();
         }
         let rep = s.verify_chain().unwrap();
-        assert_eq!(rep.first_bad_seq, Some(3), "連番の飛びを検出する");
+        assert_eq!(rep.first_bad_seq, Some(3), "detects a gap in the sequence");
         std::fs::remove_dir_all(dir).ok();
     }
 
@@ -1086,9 +1081,9 @@ pub mod tests {
         s.append(NewEvent::new("k", "job.updated", json!({"job_id": "job-1", "status": "done", "result_summary": "ok"})).run(Some("run-1"))).unwrap();
         let before = s.projection_digest().unwrap();
         let rev = s.revision().unwrap();
-        assert_eq!(rev, 4, "run.started / asset / job.created / 終了 で 4 回進む");
+        assert_eq!(rev, 4, "advances 4 times: run.started / asset / job.created / end");
         assert_eq!(s.rebuild().unwrap(), 5);
-        assert_eq!(s.projection_digest().unwrap(), before, "再生しても同じ状態になる");
+        assert_eq!(s.projection_digest().unwrap(), before, "replay gives the same state");
         assert_eq!(s.revision().unwrap(), rev);
         let job = s.query_one("SELECT status, attempt_count, result_summary FROM jobs WHERE job_id = 'job-1'", &[]).unwrap().unwrap();
         assert_eq!(job["status"], "done");
@@ -1103,7 +1098,7 @@ pub mod tests {
         assert_eq!(size, 5);
         assert_eq!(sha, util::sha256_hex(b"hello"));
         let (sha2, _) = s.put_bytes(b"hello").unwrap();
-        assert_eq!(sha, sha2, "同じ内容は同じ場所に入る");
+        assert_eq!(sha, sha2, "the same content goes to the same place");
         assert!(s.verify_blob(&sha).unwrap());
         assert!(s.blob_path("../../etc/passwd").is_err());
         std::fs::remove_dir_all(dir).ok();

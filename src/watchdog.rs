@@ -1,9 +1,9 @@
-//! 核から独立したウォッチドッグと緊急停止(設計書 5.2)。
+//! The watchdog, independent of the kernel, and the emergency stop.
 //!
-//! 核は 1 秒ごとに生存の印を書く。印が途絶えたら、ウォッチドッグは核が起動した
-//! 外部コマンド(受信中の tcpdump や hackrf_transfer など)を止め、機材を元の状態に戻す。
-//! 核が落ちても、実機側の操作が動き続けないようにするための仕組み。
-//! やったことは自分の日誌に書き、核は次の起動時にそれを記録層へ取り込む。
+//! The kernel writes a liveness mark every second. When the mark stops, the watchdog stops the external
+//! commands the kernel started (a running tcpdump, hackrf_transfer, ...) and returns the devices to their original
+//! state, so that operations on real devices do not keep running when the kernel dies.
+//! It writes what it did to its own journal; the kernel takes that into the record layer at its next start.
 
 use crate::config::Config;
 use crate::drivers::DeviceRegistry;
@@ -15,14 +15,14 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// 印がこれより古ければ、核は止まっているとみなす。
+/// If the mark is older than this, the kernel is considered stopped.
 pub const STALE_AFTER: Duration = Duration::from_secs(5);
 
 pub fn journal_path(run_dir: &Path) -> PathBuf {
     run_dir.join("watchdog.jsonl")
 }
 
-/// 核が生きていることを示す印を書く。
+/// Write the mark that shows the kernel is alive.
 pub fn beat(cfg: &Config) {
     let tmp = cfg.heartbeat_path().with_extension("tmp");
     if std::fs::write(&tmp, format!("{} {} {}", util::mono_ns(), util::boot_id(), std::process::id())).is_ok() {
@@ -33,9 +33,9 @@ pub fn beat(cfg: &Config) {
 #[derive(Debug, PartialEq)]
 pub enum KernelState {
     Alive,
-    /// 印が古い、または印を書いたプロセスがいない。
+    /// The mark is old, or the process that wrote it is gone.
     Dead(String),
-    /// 核がまだ一度も起動していない。
+    /// The kernel has never been started.
     NeverStarted,
 }
 
@@ -43,19 +43,19 @@ pub fn kernel_state(cfg: &Config) -> KernelState {
     let Ok(s) = std::fs::read_to_string(cfg.heartbeat_path()) else { return KernelState::NeverStarted };
     let mut it = s.split_whitespace();
     let (Some(ns), Some(boot), Some(pid)) = (it.next().and_then(|n| n.parse::<i64>().ok()), it.next(), it.next().and_then(|p| p.parse::<i32>().ok())) else {
-        return KernelState::Dead("生存の印が読めない".into());
+        return KernelState::Dead("cannot read the liveness mark".into());
     };
     if boot != util::boot_id() {
-        return KernelState::Dead("ホストが再起動した".into());
+        return KernelState::Dead("the host was rebooted".into());
     }
-    // SAFETY: シグナル 0 は、プロセスの有無を確かめるだけで何も送らない。
+    // SAFETY: signal 0 only checks whether the process exists; nothing is sent.
     let exists = unsafe { libc::kill(pid, 0) } == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
     if !exists {
-        return KernelState::Dead(format!("核のプロセス {pid} がいない"));
+        return KernelState::Dead(format!("kernel process {pid} is gone"));
     }
     let age = util::mono_ns() - ns;
     if age > STALE_AFTER.as_nanos() as i64 {
-        return KernelState::Dead(format!("生存の印が {} ms 途絶えている", age / 1_000_000));
+        return KernelState::Dead(format!("the liveness mark has been stale for {} ms", age / 1_000_000));
     }
     KernelState::Alive
 }
@@ -68,13 +68,13 @@ fn log(cfg: &Config, kind: &str, detail: Value) {
     }
 }
 
-/// 緊急停止。核が起動した外部コマンドを止め、機材を元に戻す。
+/// Emergency stop. Stops the external commands the kernel started and returns the devices to their original state.
 pub fn emergency_stop(cfg: &Config, why: &str) -> Value {
     let mut killed = Vec::new();
     if let Ok(rd) = std::fs::read_dir(cfg.active_dir()) {
         for e in rd.flatten() {
             if let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<i32>().ok()) {
-                // SAFETY: 核が起動した子プロセスのグループへシグナルを送るだけ。
+                // SAFETY: only sends a signal to the process group of a child the kernel started.
                 unsafe {
                     libc::kill(-pid, libc::SIGKILL);
                 }
@@ -83,7 +83,7 @@ pub fn emergency_stop(cfg: &Config, why: &str) -> Value {
             std::fs::remove_file(e.path()).ok();
         }
     }
-    // 機材ごとの後片付け(モニター用インタフェースの削除など)。
+    // Per-device cleanup (removing the monitor interface, and so on).
     let mut devices = Vec::new();
     if let Ok(reg) = DeviceRegistry::load(&cfg.devices_path, &cfg.base) {
         for dev in reg.all() {
@@ -96,7 +96,7 @@ pub fn emergency_stop(cfg: &Config, why: &str) -> Value {
     detail
 }
 
-/// 核を見張り続ける。
+/// Keep watching the kernel.
 pub fn run(cfg: &Config, stop: &dyn Fn() -> bool) {
     log(cfg, "watchdog_started", json!({"pid": std::process::id()}));
     let mut handled = false;
@@ -113,7 +113,7 @@ pub fn run(cfg: &Config, stop: &dyn Fn() -> bool) {
     }
 }
 
-/// ウォッチドッグの日誌を記録層へ取り込む。核の起動時に呼ぶ。
+/// Take the watchdog's journal into the record layer. Called when the kernel starts.
 pub fn ingest(k: &crate::kernel::Kernel) -> Result<usize> {
     let Ok(text) = std::fs::read_to_string(journal_path(&k.cfg.run_dir)) else { return Ok(0) };
     let done = k.store.scalar_i64("SELECT COUNT(*) FROM events WHERE kind = 'watchdog.event'", &[])? as usize;

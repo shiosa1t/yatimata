@@ -1,5 +1,5 @@
-//! Yatimata: ハードウェアセキュリティ研究のための実行基盤。
-//! 設計は Yatimata.md、モジュールの対応は README.md を参照。
+//! Yatimata: an execution harness for hardware security research.
+//! See README.md for the module map.
 
 pub mod ble;
 pub mod cap;

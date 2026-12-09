@@ -1,13 +1,10 @@
-//! はじめの設定(`yatimata setup` と `yatimata doctor`)。
+//! First-time setup (`yatimata setup` and `yatimata doctor`): lists what is missing and the next command to run
+//! (read-only), finds the attached devices from sysfs (nothing is sent to them), and writes config files from what
+//! was chosen in the console (only when started by `yatimata setup`).
 //!
-//! やることは 3 つだけ:
-//!   - いまの状態を点検して、足りない所と、次に打つコマンドを並べる(読み取りだけ)
-//!   - この機械につながっている機材を sysfs から探す(機材へは何も送らない)
-//!   - 画面で選んだ内容から設定ファイルを書く(`yatimata setup` で起動したときだけ)
-//!
-//! 書くのは機材・許可範囲・モデルの割り当てまで。承認(approvals.toml)は書かない。
-//! 核の起動やモデルの認証のように root の権限が要るものは実行せず、打つコマンドを見せる。
-//! 書き込みは、起動した人の端末に出した合言葉を持つページからだけ受ける。
+//! It writes devices, scope and model assignments, never approvals (approvals.toml). Things that need root (starting
+//! the kernel, model login) are not run: the command is shown instead.
+//! Writes are accepted only from a page that holds the key printed on the terminal of whoever started it.
 
 use crate::config::Config;
 use crate::drivers::DeviceRegistry;
@@ -19,7 +16,7 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-pub const DEFAULT_PORT: u16 = 8788;
+pub const DEFAULT_PORT: u16 = 61788;
 
 const EX_HARNESS: &str = include_str!("../config.example/harness.toml");
 const EX_APPROVALS: &str = include_str!("../config.example/approvals.toml");
@@ -27,17 +24,19 @@ const EX_ORACLES: &str = include_str!("../config.example/oracles.toml");
 const EX_KNOWN: &str = include_str!("../config.example/known_issues.toml");
 const EX_MODELS: &str = include_str!("../config.example/models.toml");
 
-/// 設定の置き場所と、書き込みの合言葉。
+/// Where the config lives, and the key that allows writing.
 #[derive(Clone)]
 pub struct Ctx {
-    /// harness.toml の場所(まだ無くてもよい)。
+    /// Path of harness.toml (may not exist yet).
     pub config: PathBuf,
-    /// あれば書き込める。`yatimata setup` が起動時に作って端末に出す。
+    /// Writable when set. `yatimata setup` creates it at start and prints it on the terminal.
     pub key: Option<String>,
 }
 
 struct Paths {
     base: PathBuf,
+    /// Root for credentials (secrets/ and keys/). For a project that uses the global model manifest, the global root.
+    cred: PathBuf,
     harness: PathBuf,
     devices: PathBuf,
     scope: PathBuf,
@@ -51,15 +50,21 @@ struct Paths {
 }
 
 impl Ctx {
+    /// Base directory (parent of data/ run/ secrets/ keys/ projects/). Same rule as the kernel.
+    pub fn base(&self) -> PathBuf {
+        self.paths().base
+    }
+
     fn paths(&self) -> Paths {
         let harness = if self.config.is_absolute() { self.config.clone() } else { std::env::current_dir().unwrap_or_default().join(&self.config) };
         let dir = harness.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
-        // 核と同じ決まり: config/ の下にあれば、その親が根。
+        // Same rule as the kernel: when the file is under config/, its parent is the base.
         let base = if dir.file_name().map(|n| n == "config").unwrap_or(false) { dir.parent().map(Path::to_path_buf).unwrap_or_else(|| dir.clone()) } else { dir.clone() };
-        let cfg = if harness.exists() { Config::load(&harness).map_err(|e| format!("{e:#}")) } else { Err("まだない".to_string()) };
+        let cfg = if harness.exists() { Config::load(&harness).map_err(|e| format!("{e:#}")) } else { Err("not created yet".to_string()) };
         match &cfg {
             Ok(c) => Paths {
                 base: c.base.clone(),
+                cred: c.cred_base(),
                 harness,
                 devices: c.devices_path.clone(),
                 scope: c.scope_path.clone(),
@@ -81,6 +86,7 @@ impl Ctx {
                 known: dir.join("known_issues.toml"),
                 bin: base.join("bin"),
                 kernel_sock: base.join("run").join("sock").join("kernel.sock"),
+                cred: base.clone(),
                 base,
                 cfg,
             },
@@ -89,7 +95,7 @@ impl Ctx {
 }
 
 impl Ctx {
-    /// 核と Gateway のソケット。設定がまだ読めないときは、既定の場所。
+    /// Kernel and Gateway sockets. The default location when the config cannot be read yet.
     pub fn sockets(&self) -> (PathBuf, PathBuf) {
         let p = self.paths();
         let gw = p.kernel_sock.with_file_name("gateway.sock");
@@ -97,13 +103,13 @@ impl Ctx {
     }
 }
 
-// ---------- 機材を探す ----------
+// ---------- Finding devices ----------
 
 fn read_trim(p: &Path) -> Option<String> {
     std::fs::read_to_string(p).ok().map(|s| s.trim().to_string())
 }
 
-/// 既定の経路(このホスト自身の通信)が通っているインタフェース。
+/// Interfaces that carry the default route (this host's own traffic).
 fn default_route_ifaces() -> Vec<String> {
     let text = std::fs::read_to_string("/proc/net/route").unwrap_or_default();
     text.lines().skip(1).filter_map(|l| {
@@ -118,12 +124,11 @@ struct WifiFound {
     iface: String,
     driver: String,
     mac: String,
-    /// 使えない理由。この機械の通信に使っているものは選ばせない。
+    /// Why it cannot be used. Interfaces this machine uses for its own traffic are not offered.
     busy: Option<String>,
 }
 
-/// このアダプタがモニターモードを持つか。`iw phy <名前> info` を読むだけで、機材には何も送らない。
-/// iw が無い、読めないときは None(分からない)。
+/// Whether this adapter supports monitor mode, from `iw phy <name> info` (nothing is sent to the device). None when unknown.
 fn monitor_capable(net: &Path) -> Option<bool> {
     let phy = read_trim(&net.join("phy80211/name"))?;
     if !phy.bytes().all(|b| b.is_ascii_alphanumeric()) {
@@ -137,7 +142,7 @@ fn monitor_capable(net: &Path) -> Option<bool> {
     Some(monitor_in_iw_info(&String::from_utf8_lossy(&out.stdout)))
 }
 
-/// `iw phy info` の「Supported interface modes」の並びに monitor があるか。
+/// Whether "monitor" is listed under "Supported interface modes" in `iw phy info`.
 fn monitor_in_iw_info(text: &str) -> bool {
     let mut inside = false;
     for l in text.lines() {
@@ -164,12 +169,12 @@ fn find_wifi() -> Vec<WifiFound> {
         if !p.join("phy80211").exists() {
             continue;
         }
-        // 803 はモニターモード。核が作った受信用のインタフェースなので、機材としては数えない。
+        // 803 is monitor mode: a receive interface the kernel created, not a device of its own.
         if read_trim(&p.join("type")).as_deref() == Some("803") {
             continue;
         }
         let iface = e.file_name().to_string_lossy().to_string();
-        // ドライバ名。リンクが見えない機械では uevent から読む。
+        // Driver name. Read from uevent on machines where the link is not visible.
         let driver = std::fs::read_link(p.join("device/driver"))
             .ok()
             .and_then(|d| d.file_name().map(|n| n.to_string_lossy().to_string()))
@@ -177,11 +182,11 @@ fn find_wifi() -> Vec<WifiFound> {
             .unwrap_or_default();
         let Some(mac) = read_trim(&p.join("address")).and_then(|m| util::normalize_mac(&m)) else { continue };
         let busy = if routes.contains(&iface) {
-            Some("この機械の通信(既定の経路)に使っている".to_string())
+            Some("carries this machine's default route".to_string())
         } else if read_trim(&p.join("carrier")).as_deref() == Some("1") {
-            Some("いま接続中".to_string())
+            Some("currently connected".to_string())
         } else if monitor_capable(&p) == Some(false) {
-            Some("モニターモード(受信専用の動作)を持たない".to_string())
+            Some("no monitor mode".to_string())
         } else {
             None
         };
@@ -191,9 +196,8 @@ fn find_wifi() -> Vec<WifiFound> {
     out
 }
 
-/// USB には見えているのに、ネットワークのインタフェースができていない Wi-Fi アダプタ。
-/// ドライバが初期化に失敗している(電力不足、ハブ越し、ほかのソフトが先に触っている、など)。
-/// 返すのは (USB の場所, ドライバ名)。sysfs を読むだけ。
+/// Wi-Fi adapters visible on USB but without a network interface: the driver failed to initialise (not enough power,
+/// behind a hub, other software touching it first). Returns (USB location, driver name). Only reads sysfs.
 fn find_wifi_stuck() -> Vec<(String, String)> {
     const WIFI_DRIVERS: [&str; 8] = ["mt76", "mt79", "rtl8", "rtw", "rt2800usb", "rt73usb", "ath9k_htc", "carl9170"];
     let mut out = Vec::new();
@@ -201,7 +205,7 @@ fn find_wifi_stuck() -> Vec<(String, String)> {
     for e in rd.flatten() {
         let p = e.path();
         let name = e.file_name().to_string_lossy().to_string();
-        // インタフェースの項目だけ(例: 2-1.4.1:1.0)。
+        // Interface entries only (for example 2-1.4.1:1.0).
         if !name.contains(':') {
             continue;
         }
@@ -214,7 +218,7 @@ fn find_wifi_stuck() -> Vec<(String, String)> {
     out
 }
 
-/// HackRF One(USB 1d50:6089)のシリアル番号。
+/// Serial numbers of HackRF One devices (USB 1d50:6089).
 fn find_hackrf() -> Vec<String> {
     let mut out = Vec::new();
     let Ok(rd) = std::fs::read_dir("/sys/bus/usb/devices") else { return out };
@@ -230,7 +234,7 @@ fn find_hackrf() -> Vec<String> {
     out
 }
 
-/// 公開版のビルド(受信専用)か。模擬ターゲット向けの操作が入っていない。
+/// Whether this is the public (receive-only) build, without the mock-target operations.
 pub fn passive_only() -> bool {
     !crate::drivers::build_features().contains(&"lab")
 }
@@ -243,7 +247,7 @@ pub fn detect() -> Value {
     })
 }
 
-// ---------- 点検 ----------
+// ---------- Checks ----------
 
 fn in_path(tool: &str) -> bool {
     let path = std::env::var("PATH").unwrap_or_default();
@@ -270,41 +274,41 @@ fn step(id: &str, title: &str, state: &str, lines: Vec<String>, cmds: Vec<String
     json!({"id": id, "title": title, "state": state, "lines": lines, "cmds": cmds})
 }
 
-/// 手順の一覧。state は "ok"(済み)/ "todo"(まだ)/ "warn"(進めるが気をつける所がある)。
+/// The list of steps. state is "ok" (done) / "todo" (not yet) / "warn" (usable, but needs attention).
 pub fn steps(ctx: &Ctx) -> Vec<Value> {
     let p = ctx.paths();
     let cfg_flag = if ctx.config == Path::new("config/harness.toml") { String::new() } else { format!(" --config {}", ctx.config.display()) };
     let mut out = Vec::new();
 
-    // 1. 土台
+    // 1. Base
     {
         let mut lines = Vec::new();
         let mut cmds = Vec::new();
         let mut state = "ok";
         let bins = ["yatimata", "yati-role"].iter().all(|b| p.bin.join(b).is_file());
         if bins {
-            lines.push(format!("実行ファイル: {}", p.bin.display()));
+            lines.push(format!("Binaries: {}", p.bin.display()));
         } else {
             state = "todo";
-            lines.push(format!("実行ファイルが {} にない", p.bin.display()));
+            lines.push(format!("Binaries not found in {}", p.bin.display()));
             cmds.push("cargo build --release && mkdir -p bin && cp target/release/yatimata target/release/yati-role bin/".to_string());
         }
         let missing: Vec<&str> = ["systemd-run", "sudo"].into_iter().filter(|t| !in_path(t)).collect();
         if missing.is_empty() {
-            lines.push("systemd-run と sudo がある(核は root で、作業役は隔離して動かす)".to_string());
+            lines.push("systemd-run and sudo found".to_string());
         } else {
             state = "todo";
-            lines.push(format!("見つからない: {}(核の起動と、作業役の隔離に使う)", missing.join(", ")));
+            lines.push(format!("Missing: {} (needed to start the kernel and sandbox the workers)", missing.join(", ")));
         }
         if passive_only() {
-            lines.push("このビルドは受信専用: Wi-Fi の受信(wifi.capture)、HackRF の受信(sdr.sweep / sdr.capture / ble.scan)、取得済みデータの解析(pcap.summarize)。電波もパケットも送らない".to_string());
+            lines.push("Receive-only build: wifi.capture, sdr.sweep, sdr.capture, ble.scan, pcap.summarize. Nothing is transmitted".to_string());
         } else {
-            lines.push("このビルドには模擬ターゲット向けの操作(機能フラグ lab)が入っている。公開版は付けずに組み立てる".to_string());
+            lines.push("This build includes the mock-target operations (feature lab). The public build is made without it".to_string());
         }
-        out.push(step("base", "土台", state, lines, cmds));
+        out.push(step("base", "Base", state, lines, cmds));
     }
 
-    // 2. 機材
+    // 2. Devices
     let rows = device_rows(&p.devices);
     {
         let mut lines = Vec::new();
@@ -314,18 +318,18 @@ pub fn steps(ctx: &Ctx) -> Vec<Value> {
         match parsed {
             None => {
                 state = "todo";
-                lines.push("機材をまだ登録していない".to_string());
+                lines.push("No devices registered".to_string());
                 for (at, drv) in find_wifi_stuck() {
-                    lines.push(format!("USB には Wi-Fi アダプタ({drv}、{at})が見えているが、インタフェースができていない。ドライバが初期化に失敗している。挿し直す、ハブを介さず本体の口につなぐ、NetworkManager の管理から外す、のどれかを試し、dmesg を見ること"));
+                    lines.push(format!("A Wi-Fi adapter ({drv}, {at}) is on USB but has no interface: the driver failed to initialise. Replug it, connect it without a hub, or stop NetworkManager from managing it; see dmesg"));
                 }
             }
             Some(Err(e)) => {
                 state = "todo";
-                lines.push(format!("devices.toml を読めない: {e}"));
+                lines.push(format!("Cannot read devices.toml: {e}"));
             }
             Some(Ok(())) if rows.is_empty() => {
                 state = "todo";
-                lines.push("機材をまだ登録していない".to_string());
+                lines.push("No devices registered".to_string());
             }
             Some(Ok(())) => {
                 let wifi = find_wifi();
@@ -338,16 +342,16 @@ pub fn steps(ctx: &Ctx) -> Vec<Value> {
                             tools.extend(["iw", "ip", "tcpdump"]);
                             let want = util::normalize_mac(s(r, "expect_mac"));
                             match wifi.iter().find(|w| w.iface == s(r, "iface")) {
-                                Some(w) if want.is_none() || want.as_deref() == Some(w.mac.as_str()) => lines.push(format!("{id}: Wi-Fi アダプタ {}({})がつながっている", w.iface, w.driver)),
+                                Some(w) if want.is_none() || want.as_deref() == Some(w.mac.as_str()) => lines.push(format!("{id}: Wi-Fi adapter {} ({}) connected", w.iface, w.driver)),
                                 Some(w) => {
                                     state = "warn";
-                                    lines.push(format!("{id}: {} の MAC が登録と違う({})。取り違えを防ぐため、核はこの機材を使わない", w.iface, w.mac));
+                                    lines.push(format!("{id}: MAC of {} differs from the registered one ({}). The kernel will not use this device", w.iface, w.mac));
                                 }
                                 None => {
                                     state = "warn";
-                                    lines.push(format!("{id}: Wi-Fi アダプタ {} が見つからない", s(r, "iface")));
+                                    lines.push(format!("{id}: Wi-Fi adapter {} not found", s(r, "iface")));
                                     for (at, drv) in find_wifi_stuck() {
-                                        lines.push(format!("USB には Wi-Fi アダプタ({drv}、{at})が見えているが、インタフェースができていない。ドライバが初期化に失敗している。挿し直す、ハブを介さず本体の口につなぐ、NetworkManager の管理から外す、のどれかを試し、dmesg を見ること"));
+                                        lines.push(format!("A Wi-Fi adapter ({drv}, {at}) is on USB but has no interface: the driver failed to initialise. Replug it, connect it without a hub, or stop NetworkManager from managing it; see dmesg"));
                                     }
                                 }
                             }
@@ -356,10 +360,10 @@ pub fn steps(ctx: &Ctx) -> Vec<Value> {
                             tools.extend(["hackrf_info", "hackrf_sweep", "hackrf_transfer"]);
                             let serial = s(r, "serial");
                             if sdr.iter().any(|x| serial.is_empty() || x == serial) {
-                                lines.push(format!("{id}: HackRF One がつながっている"));
+                                lines.push(format!("{id}: HackRF One connected"));
                             } else {
                                 state = "warn";
-                                lines.push(format!("{id}: HackRF One が見つからない"));
+                                lines.push(format!("{id}: HackRF One not found"));
                             }
                         }
                         other => lines.push(format!("{id}: {other}")),
@@ -370,7 +374,7 @@ pub fn steps(ctx: &Ctx) -> Vec<Value> {
                 let missing: Vec<&str> = tools.into_iter().filter(|t| !in_path(t)).collect();
                 if !missing.is_empty() {
                     state = "warn";
-                    lines.push(format!("見つからない道具: {}", missing.join(", ")));
+                    lines.push(format!("Missing tools: {}", missing.join(", ")));
                     let mut pk = Vec::new();
                     if missing.iter().any(|m| m.starts_with("hackrf")) {
                         pk.push("hackrf");
@@ -387,17 +391,17 @@ pub fn steps(ctx: &Ctx) -> Vec<Value> {
                 }
             }
         }
-        out.push(step("devices", "機材", state, lines, cmds));
+        out.push(step("devices", "Devices", state, lines, cmds));
     }
 
-    // 3. 許可範囲
+    // 3. Scope
     {
         let mut lines = Vec::new();
         let mut state = "ok";
         match std::fs::read_to_string(&p.scope) {
             Err(_) => {
                 state = "todo";
-                lines.push("許可範囲をまだ書いていない。書くまで、核は何も通さない".to_string());
+                lines.push("No scope yet. The kernel lets nothing through until one is written".to_string());
             }
             Ok(t) => match Scope::parse(&t) {
                 Err(e) => {
@@ -405,36 +409,28 @@ pub fn steps(ctx: &Ctx) -> Vec<Value> {
                     lines.push(format!("{e:#}"));
                 }
                 Ok(sc) => {
-                    lines.push(format!("検査対象 {} 件、SDR で受信してよい範囲 {} 件", sc.bssid.len() + sc.mac.len() + sc.lab.len(), sc.sdr_rx_mhz.len()));
-                    lines.push(format!("副作用の上限: {}", sc.max_effect.as_str()));
+                    lines.push(format!("Targets: {}   SDR receive ranges: {}", sc.bssid.len() + sc.mac.len() + sc.lab.len(), sc.sdr_rx_mhz.len()));
+                    lines.push(format!("Effect ceiling: {}", sc.max_effect.as_str()));
                     if passive_only() && sc.max_effect > crate::effect::Effect::Passive {
                         state = "warn";
-                        lines.push("このビルドに入っているのは受信までの操作だけ。上限を上げても、できることは増えない。passive に戻しておくこと".to_string());
+                        lines.push("This build only has receive operations. Raising the ceiling adds nothing; set it back to passive".to_string());
                     }
-                    let mut mon = vec!["スペクトラム", "許可範囲の BSSID"];
-                    if sc.monitor_wifi_survey {
-                        mon.push("周辺の AP の一覧");
-                    }
-                    if sc.monitor_ble_adv {
-                        mon.push("BLE の広告");
-                    }
-                    lines.push(format!("モニターで見せるもの: {}", mon.join("、")));
                     let kinds: Vec<&str> = rows.iter().map(|r| s(r, "kind")).collect();
                     if kinds.contains(&"wifi_monitor") && (sc.bssid.is_empty() || sc.channels.is_empty()) {
                         state = "warn";
-                        lines.push("Wi-Fi アダプタを登録しているが、BSSID かチャンネルが空。このままだと Wi-Fi の受信は 1 つも通らない".to_string());
+                        lines.push("A Wi-Fi adapter is registered but no BSSID or channel is set: no Wi-Fi capture will pass".to_string());
                     }
                     if kinds.contains(&"hackrf") && sc.sdr_rx_mhz.is_empty() {
                         state = "warn";
-                        lines.push("HackRF One を登録しているが、受信してよい周波数の範囲が空。このままだと SDR の受信は 1 つも通らない".to_string());
+                        lines.push("A HackRF One is registered but no receive range is set: no SDR capture will pass".to_string());
                     }
                 }
             },
         }
-        out.push(step("scope", "許可範囲", state, lines, vec![]));
+        out.push(step("scope", "Scope", state, lines, vec![]));
     }
 
-    // 4. モデル
+    // 4. Models
     {
         let mut lines = Vec::new();
         let mut cmds = Vec::new();
@@ -442,7 +438,7 @@ pub fn steps(ctx: &Ctx) -> Vec<Value> {
         match std::fs::read_to_string(&p.models) {
             Err(_) => {
                 state = "todo";
-                lines.push("モデルの割り当てをまだ書いていない".to_string());
+                lines.push("No model assignments yet".to_string());
             }
             Ok(t) => match Manifest::parse(&t) {
                 Err(e) => {
@@ -450,73 +446,144 @@ pub fn steps(ctx: &Ctx) -> Vec<Value> {
                     lines.push(format!("{e:#}"));
                 }
                 Ok(m) => {
-                    for (role, ids, label) in [("planner", &m.planner, "計画役"), ("worker", &m.worker, "作業役"), ("verifier", &m.verifier, "検証役")] {
+                    for (role, ids, label) in [("planner", &m.planner, "Planner"), ("worker", &m.worker, "Worker"), ("verifier", &m.verifier, "Verifier")] {
                         if ids.is_empty() {
                             state = "todo";
-                            lines.push(format!("{label}({role})にモデルを割り当てていない"));
+                            lines.push(format!("{label} ({role}): no model assigned"));
                         } else {
                             let names: Vec<String> = ids.iter().filter_map(|i| m.get(i)).map(|d| d.api_model.clone().unwrap_or_else(|| d.id.clone())).collect();
                             lines.push(format!("{label}: {}", names.join(", ")));
                         }
                     }
                     if m.models.iter().any(|d| d.provider == "openai_siwc") {
-                        match std::fs::metadata(p.base.join("secrets").join("openai_siwc.json")) {
-                            Ok(_) => lines.push("Sign in with ChatGPT: ログイン済み".to_string()),
+                        match std::fs::metadata(p.cred.join("secrets").join("openai_siwc.json")) {
+                            Ok(_) => lines.push("Sign in with ChatGPT: logged in".to_string()),
                             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                                lines.push("Sign in with ChatGPT: ここからは確かめられない(認証情報は root だけが読める)".to_string());
+                                lines.push("Sign in with ChatGPT: cannot check from here (credentials are readable by root only)".to_string());
                                 cmds.push(format!("sudo bin/yatimata login status{cfg_flag}"));
                             }
                             Err(_) => {
                                 if state == "ok" {
                                     state = "todo";
                                 }
-                                lines.push("Sign in with ChatGPT: まだログインしていない。戻り先は 127.0.0.1:1455 なので、別の PC からは先に ssh -L 1455:127.0.0.1:1455 <このホスト> で転送する".to_string());
+                                lines.push("Sign in with ChatGPT: not logged in. The callback goes to 127.0.0.1:1455; from another PC, forward it first with ssh -L 1455:127.0.0.1:1455 <this host>".to_string());
                                 cmds.push(format!("sudo bin/yatimata login openai{cfg_flag}"));
                             }
                         }
                     }
+                    for name in KEY_NAMES {
+                        let file = format!("keys/{name}.key");
+                        if m.models.iter().any(|d| d.auth_file.as_deref() == Some(file.as_str())) {
+                            if key_registered(&p.cred, name) {
+                                lines.push(format!("API key ({name}): saved"));
+                            } else {
+                                if state == "ok" {
+                                    state = "todo";
+                                }
+                                lines.push(format!("API key ({name}): not set"));
+                            }
+                        }
+                    }
                     for d in m.models.iter().filter(|d| d.auth_env.is_some()) {
-                        lines.push(format!("{}: 鍵は環境変数 {} から Gateway だけが読む", d.id, d.auth_env.as_deref().unwrap_or("")));
+                        lines.push(format!("{}: key read from environment variable {} by the Gateway only", d.id, d.auth_env.as_deref().unwrap_or("")));
                     }
                 }
             },
         }
-        out.push(step("models", "モデル", state, lines, cmds));
+        out.push(step("models", "Models", state, lines, cmds));
     }
 
-    // 5. 起動
+    // Language of the console. Global only.
+    {
+        let lang = p.cfg.as_ref().map(|c| c.console_lang.clone()).unwrap_or_else(|_| "en".to_string());
+        out.push(step("general", "Language", "ok", vec![format!("Current: {}", if lang == "ja" { "Japanese" } else { "English" })], vec![]));
+    }
+
+    // Monitor ranges: a device-level setting, shown only in global settings.
+    {
+        let (state, lines) = match std::fs::read_to_string(monitor_path(&p)) {
+            Err(_) => ("todo", vec!["Monitor ranges are not set. The monitor receives nothing until they are.".to_string()]),
+            Ok(t) => match crate::monitor::MonitorCfg::parse(&t) {
+                Err(e) => ("todo", vec![format!("{e:#}")]),
+                Ok(c) if c.channels.is_empty() && c.rx_mhz.is_empty() => ("todo", vec!["Monitor ranges are not set. The monitor receives nothing until they are.".to_string()]),
+                Ok(c) => (
+                    "ok",
+                    vec![
+                        format!("Wi-Fi channels: {}", if c.channels.is_empty() { "none".to_string() } else { c.channels.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(", ") }),
+                        format!("SDR ranges: {}", if c.rx_mhz.is_empty() { "none".to_string() } else { c.rx_mhz.iter().map(|(a, b)| format!("{a}–{b} MHz")).collect::<Vec<_>>().join(", ") }),
+                        format!("Nearby APs: {} · BLE advertising: {}", if c.survey { "listed" } else { "hidden" }, if c.ble_adv { "decoded" } else { "off" }),
+                    ],
+                ),
+            },
+        };
+        out.push(step("monitor", "Monitor", state, lines, vec![]));
+    }
+
+    // Tag the device and model steps of a project that borrows them from global settings (they are changed there).
+    let own_dir = p.harness.parent().map(Path::to_path_buf).unwrap_or_default();
+    for (id, path) in [("devices", &p.devices), ("models", &p.models)] {
+        if path.parent() != Some(own_dir.as_path()) {
+            if let Some(s) = out.iter_mut().find(|s| s["id"] == id) {
+                s["shared"] = json!(true);
+            }
+        }
+    }
+
+    // 5. Start
     let up = rpc::call(&p.kernel_sock, "status", json!({}), Duration::from_secs(3));
     {
         let (state, lines, cmds) = match &up {
-            Ok(_) => ("ok", vec!["核が動いている".to_string()], vec![]),
+            Ok(_) => (
+                "ok",
+                vec!["The kernel is running. Start a run from the dashboard or with the command below".to_string()],
+                vec![format!("bin/yatimata run start{cfg_flag} --goal \"<what to examine>\""), format!("bin/yatimata run stop{cfg_flag}")],
+            ),
             Err(_) => {
-                let mut lines = vec!["核がまだ動いていない".to_string()];
+                let mut lines = vec!["The kernel is not running".to_string()];
                 if let Err(e) = &p.cfg {
                     lines.push(format!("harness.toml: {e}"));
                 }
-                let up_cmd = if cfg_flag.is_empty() { "scripts/up.sh".to_string() } else { format!("YATI_CONFIG={} scripts/up.sh", ctx.config.display()) };
+                // projects/<ID>/config/harness.toml can be started by ID.
+                let project_id = p.harness.parent().and_then(|c| c.parent()).filter(|d| d.parent().and_then(|x| x.file_name()).map(|n| n == "projects").unwrap_or(false)).and_then(|d| d.file_name()).map(|n| n.to_string_lossy().to_string());
+                let up_cmd = match project_id {
+                    Some(id) => format!("YATI_PROJECT={id} scripts/up.sh"),
+                    None if cfg_flag.is_empty() => "scripts/up.sh".to_string(),
+                    None => format!("YATI_CONFIG={} scripts/up.sh", ctx.config.display()),
+                };
                 ("todo", lines, vec![up_cmd])
             }
         };
-        out.push(step("start", "起動", state, lines, cmds));
+        out.push(step("start", "Start", state, lines, cmds));
     }
 
-    // 6. 最初の実行
+    // 6. First run
     {
         let run = up.ok().and_then(|_| rpc::call(&p.kernel_sock, "console.view", json!({}), Duration::from_secs(5)).ok()).map(|v| v["run"].clone());
         let (state, lines) = match run {
-            Some(r) if !r.is_null() => ("ok", vec![format!("実行 {} がある。実行画面で見られる", r["id"].as_str().unwrap_or(""))]),
-            Some(_) => ("todo", vec!["まだ実行がない。目的を書いて始める".to_string()]),
-            None => ("todo", vec!["核を起動してから".to_string()]),
+            Some(r) if !r.is_null() => ("ok", vec![format!("Run {} exists", r["id"].as_str().unwrap_or(""))]),
+            Some(_) => ("todo", vec!["No runs yet".to_string()]),
+            None => ("todo", vec!["Start the kernel first".to_string()]),
         };
-        let goal = if passive_only() { "許可した範囲の電波を受信だけで調べ、見えたものをまとめる" } else { "<調べたいこと>" };
-        out.push(step("run", "最初の実行", state, lines, vec![format!("bin/yatimata run start{cfg_flag} --goal \"{goal}\""), format!("bin/yatimata run stop{cfg_flag}")]));
+        let goal = if passive_only() { "Survey the allowed ranges by receiving only and summarize what is seen" } else { "<what to examine>" };
+        out.push(step("run", "First run", state, lines, vec![format!("bin/yatimata run start{cfg_flag} --goal \"{goal}\""), format!("bin/yatimata run stop{cfg_flag}")]));
     }
     out
 }
 
-/// 画面に渡す全体。
+/// Everything the console needs. Steps are limited to what is set from the console:
+/// base and first run are left out (they appear in `yatimata doctor`), as are devices and models borrowed from global settings.
 pub fn state(ctx: &Ctx) -> Value {
+    let mut v = state_all(ctx);
+    let mut uses_global = false;
+    if let Some(steps) = v["steps"].as_array_mut() {
+        uses_global = steps.iter().any(|s| s["shared"] == json!(true));
+        steps.retain(|s| !matches!(s["id"].as_str(), Some("base" | "run" | "monitor" | "general")) && s["shared"] != json!(true));
+    }
+    v["usesGlobal"] = json!(uses_global);
+    v
+}
+
+fn state_all(ctx: &Ctx) -> Value {
     let p = ctx.paths();
     let scope = read_table(&p.scope).unwrap_or_default();
     let get = |a: &str, b: &str| scope.get(a).and_then(|t| t.get(b)).cloned().map(|v| serde_json::to_value(v).unwrap_or(Value::Null)).unwrap_or(Value::Null);
@@ -536,20 +603,130 @@ pub fn state(ctx: &Ctx) -> Value {
             "bssid": get("targets", "bssid"), "mac": get("targets", "mac"), "lab": get("targets", "lab"),
             "band": get("radio", "band"), "channels": get("radio", "channels"), "sdr_rx_mhz": get("radio", "sdr_rx_mhz"),
             "max_effect": get("limits", "max_effect"),
-            "monitor_wifi_survey": get("monitor", "wifi_survey"), "monitor_ble_adv": get("monitor", "ble_adv"),
         },
+        "keys": key_status(&p),
+        "monitor": monitor_view(&p),
+        "lang": p.cfg.as_ref().map(|c| c.console_lang.clone()).unwrap_or_else(|_| "en".to_string()),
         "models": models.map(|m| json!({
-            "models": m.models.iter().map(|d| json!({"id": d.id, "provider": d.provider, "api_model": d.api_model.clone().unwrap_or_else(|| d.id.clone()), "family": d.family})).collect::<Vec<_>>(),
+            "models": m.models.iter().map(|d| json!({"id": d.id, "provider": d.provider, "api_model": d.api_model.clone().unwrap_or_else(|| d.id.clone()), "family": d.family, "endpoint": d.endpoint})).collect::<Vec<_>>(),
+            "roles": {"planner": m.planner, "worker": m.worker, "verifier": m.verifier},
         })),
     })
 }
 
-// ---------- 書き込み ----------
+/// What the global settings page gets: devices, models and monitor. Scope and start are per project.
+pub fn state_global(ctx: &Ctx) -> Value {
+    let mut v = state_all(ctx);
+    if let Some(steps) = v["steps"].as_array_mut() {
+        steps.retain(|s| matches!(s["id"].as_str(), Some("devices" | "models" | "monitor" | "general")));
+        for s in steps.iter_mut() {
+            s.as_object_mut().map(|o| o.remove("shared"));
+        }
+    }
+    v["global"] = json!(true);
+    v
+}
 
-/// 置き換える前の中身を控えに残してから、書き込む。
+/// The console language set in the root harness.toml ("en" unless it says "ja").
+pub fn console_lang(ctx: &Ctx) -> String {
+    Config::load(&ctx.config).map(|c| c.console_lang).unwrap_or_else(|_| "en".to_string())
+}
+
+/// Set the console language: rewrites `lang` in the `[console]` section of harness.toml and leaves the rest alone.
+pub fn write_lang(ctx: &Ctx, body: &Value) -> Result<Value> {
+    let lang = match body["lang"].as_str() {
+        Some("en") => "en",
+        Some("ja") => "ja",
+        _ => bail!("lang must be \"en\" or \"ja\""),
+    };
+    let p = ctx.paths();
+    init_files(&p)?;
+    let old = std::fs::read_to_string(&p.harness).context("cannot read harness.toml")?;
+    let line = format!("lang = \"{lang}\"");
+    let mut lines: Vec<String> = old.lines().map(str::to_string).collect();
+    match lines.iter().position(|l| l.trim() == "[console]") {
+        Some(start) => {
+            let end = lines.iter().enumerate().skip(start + 1).find(|(_, l)| l.trim_start().starts_with('[')).map(|(i, _)| i).unwrap_or(lines.len());
+            match (start + 1..end).find(|i| lines[*i].trim_start().starts_with("lang") && lines[*i].contains('=')) {
+                Some(i) => lines[i] = line,
+                None => lines.insert(start + 1, line),
+            }
+        }
+        None => {
+            lines.push(String::new());
+            lines.push("[console]".to_string());
+            lines.push(line);
+        }
+    }
+    let text = lines.join("\n") + "\n";
+    Config::parse(&text, &p.base).context("the rewritten harness.toml does not parse")?;
+    let backup = write_file(&p.harness, &text)?;
+    Ok(json!({"written": "harness.toml", "backup": backup, "lang": lang}))
+}
+
+fn monitor_path(p: &Paths) -> PathBuf {
+    p.devices.with_file_name("monitor.toml")
+}
+
+fn monitor_view(p: &Paths) -> Value {
+    let c = std::fs::read_to_string(monitor_path(p)).ok().and_then(|t| crate::monitor::MonitorCfg::parse(&t).ok()).unwrap_or_default();
+    json!({"channels": c.channels, "survey": c.survey, "mine": c.mine, "rx_mhz": c.rx_mhz.iter().map(|(a, b)| json!([a, b])).collect::<Vec<_>>(), "ble_adv": c.ble_adv})
+}
+
+/// Write the monitor settings (config/monitor.toml). The operator must confirm they may receive in these ranges.
+pub fn write_monitor(ctx: &Ctx, body: &Value) -> Result<Value> {
+    if body["authorized"] != json!(true) {
+        bail!("Confirm that you are allowed to receive on these channels and frequencies");
+    }
+    let p = ctx.paths();
+    let channels: Vec<toml::Value> = match &body["channels"] {
+        Value::Null => vec![],
+        Value::Array(a) => a.iter().map(|c| c.as_i64().map(toml::Value::Integer).ok_or_else(|| anyhow!("Channels must be numbers"))).collect::<Result<_>>()?,
+        _ => bail!("Channels must be a list"),
+    };
+    let mine: Vec<toml::Value> = str_list(&body["mine"], "mine", 64)?.iter().map(|m| util::normalize_mac(m).map(|m| toml::Value::String(m.to_ascii_uppercase())).ok_or_else(|| anyhow!("Not a MAC address: {m:?}"))).collect::<Result<_>>()?;
+    let ranges: Vec<toml::Value> = match &body["rx_mhz"] {
+        Value::Null => vec![],
+        Value::Array(a) => a
+            .iter()
+            .map(|r| match (r[0].as_f64(), r[1].as_f64()) {
+                (Some(lo), Some(hi)) => Ok(toml::Value::Array(vec![toml::Value::Float(lo), toml::Value::Float(hi)])),
+                _ => Err(anyhow!("Ranges must be [low, high] in MHz")),
+            })
+            .collect::<Result<_>>()?,
+        _ => bail!("Ranges must be a list"),
+    };
+    let mut wifi = toml::Table::new();
+    wifi.insert("channels".into(), toml::Value::Array(channels));
+    wifi.insert("survey".into(), (body["survey"] == json!(true)).into());
+    wifi.insert("mine".into(), toml::Value::Array(mine));
+    let mut sdr = toml::Table::new();
+    sdr.insert("rx_mhz".into(), toml::Value::Array(ranges));
+    sdr.insert("ble_adv".into(), (body["ble_adv"] == json!(true)).into());
+    let mut doc = toml::Table::new();
+    doc.insert("wifi".into(), toml::Value::Table(wifi));
+    doc.insert("sdr".into(), toml::Value::Table(sdr));
+    let text = format!(
+        "# Monitor: what the devices may receive while monitoring (a device-level setting, not part of any project).\n# Receive only. Only headlines (identifier, name, strength) are kept, in memory.\n\n{}",
+        toml::to_string(&doc).context("could not serialize monitor settings")?
+    );
+    crate::monitor::MonitorCfg::parse(&text)?;
+    let made = init_files(&p)?;
+    let backup = write_file(&monitor_path(&p), &text)?;
+    Ok(json!({"written": "monitor.toml", "backup": backup, "created": made}))
+}
+
+/// Whether this project has its own scope.
+pub fn has_scope(ctx: &Ctx) -> bool {
+    ctx.paths().scope.is_file()
+}
+
+// ---------- Writing ----------
+
+/// Keep the previous contents as a backup, then write.
 fn write_file(path: &Path, text: &str) -> Result<Option<String>> {
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).with_context(|| format!("{} を作れない", dir.display()))?;
+        std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
     }
     let mut backup = None;
     if let Ok(old) = std::fs::read_to_string(path) {
@@ -557,19 +734,126 @@ fn write_file(path: &Path, text: &str) -> Result<Option<String>> {
             return Ok(None);
         }
         let b = PathBuf::from(format!("{}.bak-{}", path.display(), util::utc_ns() / 1_000_000_000));
-        std::fs::write(&b, old).with_context(|| format!("控え {} を書けない", b.display()))?;
+        std::fs::write(&b, old).with_context(|| format!("cannot write backup {}", b.display()))?;
         backup = b.file_name().map(|n| n.to_string_lossy().to_string());
     }
-    let tmp = PathBuf::from(format!("{}.tmp-{}", path.display(), std::process::id()));
-    std::fs::write(&tmp, text).with_context(|| format!("{} を書けない", tmp.display()))?;
-    std::fs::rename(&tmp, path).with_context(|| format!("{} を置けない", path.display()))?;
+    // Use a different temp-file name each time so concurrent writes in one process do not collide.
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let tmp = PathBuf::from(format!("{}.tmp-{}-{}", path.display(), std::process::id(), SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst)));
+    std::fs::write(&tmp, text).with_context(|| format!("cannot write {}", tmp.display()))?;
+    std::fs::rename(&tmp, path).with_context(|| format!("cannot move {} into place", path.display()))?;
     Ok(backup)
 }
 
-/// まだ無い設定ファイルを、ひな形から作る。あるものには触らない。
+fn display_name(name: &str) -> Result<String> {
+    let n = name.trim();
+    if n.is_empty() || n.chars().count() > 40 || n.chars().any(char::is_control) {
+        bail!("The name must be 1 to 40 characters");
+    }
+    Ok(n.to_string())
+}
+
+/// Rewrite `[project] name` in the text of harness.toml (add it when missing). Other lines and comments are left alone.
+fn set_project_name(text: &str, name: &str) -> String {
+    let line = format!("name = {}", toml::Value::String(name.to_string()));
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    match lines.iter().position(|l| l.trim() == "[project]") {
+        Some(start) => {
+            let end = lines.iter().enumerate().skip(start + 1).find(|(_, l)| l.trim_start().starts_with('[')).map(|(i, _)| i).unwrap_or(lines.len());
+            match (start + 1..end).find(|i| lines[*i].trim_start().starts_with("name") && lines[*i].contains('=')) {
+                Some(i) => lines[i] = line,
+                None => lines.insert(start + 1, line),
+            }
+        }
+        None => {
+            lines.push(String::new());
+            lines.push("# Name shown on the dashboard.".to_string());
+            lines.push("[project]".to_string());
+            lines.push(line);
+        }
+    }
+    lines.join("\n") + "\n"
+}
+
+/// Make the ID used in URLs and paths from the name. Names without ASCII letters or digits get a short random ID.
+fn project_id_from(name: &str, taken: &dyn Fn(&str) -> bool) -> String {
+    let mut slug = String::new();
+    for c in name.trim().chars() {
+        if c.is_ascii_alphanumeric() {
+            slug.push(c.to_ascii_lowercase());
+        } else if !slug.is_empty() && !slug.ends_with('-') {
+            slug.push('-');
+        }
+    }
+    let slug: String = slug.trim_matches('-').chars().take(16).collect();
+    let slug = slug.trim_matches('-').to_string();
+    let base = if slug.len() < 2 || matches!(slug.as_str(), "main" | "demo") { format!("p-{}", &util::new_token()[..6].to_ascii_lowercase()) } else { slug };
+    let mut id = base.clone();
+    let mut n = 2;
+    while taken(&id) {
+        id = format!("{base}-{n}");
+        n += 1;
+    }
+    id
+}
+
+/// Create the directory for a new project (one set of config, records and scope). The ID comes from the name.
+/// Only `projects/<id>/config/harness.toml` is created: no devices, no scope, and nothing runs until it is started.
+/// It is built under a temporary name and renamed at the end, so a half-made project is never visible.
+pub fn create_project(base: &Path, name: &str, use_defaults: bool) -> Result<(String, Ctx)> {
+    let name = display_name(name)?;
+    let root = base.join("projects");
+    let id = project_id_from(&name, &|id| root.join(id).exists());
+    if !crate::scope::is_plain_id(&id) || id.len() > 24 {
+        bail!("Could not make an ID");
+    }
+    let dir = root.join(&id);
+    let staging = root.join(format!(".new-{}-{}", std::process::id(), &util::new_token()[..8]));
+    // SAFETY: getuid cannot fail.
+    let uid = unsafe { libc::getuid() };
+    // Binaries are the global ones (two levels up from projects/<id>/); scope and records are the project's own.
+    // With the default settings the project borrows the global devices and models; without, it keeps its own (and its own credentials).
+    let paths = if use_defaults { "bin = \"../../bin\"\n# Devices and models come from global settings. To give this project its own, delete the two lines below and put the files in config/.\ndevices = \"../../config/devices.toml\"\nmodels = \"../../config/models.toml\"" } else { "bin = \"../../bin\"" };
+    let template = EX_HARNESS.replace("uids = [1000]", &format!("uids = [{uid}]")).replace("bin = \"bin\"", paths);
+    let text = set_project_name(&template, &name);
+    let parsed = Config::parse(&text, &dir).context("the new config does not parse")?;
+    let shared = parsed.devices_path == base.join("config").join("devices.toml") && parsed.models_path == base.join("config").join("models.toml") && parsed.cred_base() == base;
+    let own = parsed.devices_path == dir.join("config").join("devices.toml") && parsed.models_path == dir.join("config").join("models.toml");
+    if parsed.bin_dir != base.join("bin") || (use_defaults && !shared) || (!use_defaults && !own) {
+        bail!("could not locate global settings");
+    }
+    let made = (|| -> Result<()> {
+        write_file(&staging.join("config").join("harness.toml"), &text)?;
+        // Fails if it already exists (including two requests creating the same ID at once).
+        std::fs::rename(&staging, &dir).with_context(|| format!("cannot move {} into place", dir.display()))
+    })();
+    if made.is_err() {
+        std::fs::remove_dir_all(&staging).ok();
+    }
+    made?;
+    Ok((id, Ctx { config: dir.join("config").join("harness.toml"), key: None }))
+}
+
+/// Change the project's display name. Nothing is written for a project without a config yet.
+pub fn rename_project(ctx: &Ctx, name: &str) -> Result<String> {
+    let name = display_name(name)?;
+    let p = ctx.paths();
+    let old = std::fs::read_to_string(&p.harness).map_err(|_| anyhow!("This project has no config (harness.toml) yet. Set it up in Settings first"))?;
+    let text = set_project_name(&old, &name);
+    Config::parse(&text, &p.base).context("the rewritten config does not parse")?;
+    write_file(&p.harness, &text)?;
+    Ok(name)
+}
+
+/// Display name from the config (None when not set). The console re-reads it every time.
+pub fn project_name(ctx: &Ctx) -> Option<String> {
+    Config::load(&ctx.config).ok().and_then(|c| c.project_name)
+}
+
+/// Create missing config files from the templates. Existing ones are not touched.
 fn init_files(p: &Paths) -> Result<Vec<String>> {
     let mut made = Vec::new();
-    // SAFETY: getuid は失敗しない。
+    // SAFETY: getuid cannot fail.
     let uid = unsafe { libc::getuid() };
     let harness = EX_HARNESS.replace("uids = [1000]", &format!("uids = [{uid}]"));
     for (path, text) in [(&p.harness, harness.as_str()), (&p.approvals, EX_APPROVALS), (&p.oracles, EX_ORACLES), (&p.known, EX_KNOWN)] {
@@ -585,15 +869,15 @@ fn str_list(v: &Value, what: &str, max: usize) -> Result<Vec<String>> {
     let a = match v {
         Value::Null => return Ok(vec![]),
         Value::Array(a) => a,
-        _ => bail!("{what} は並びで渡す"),
+        _ => bail!("{what} must be a list"),
     };
     if a.len() > max {
-        bail!("{what} が多すぎる(最大 {max})");
+        bail!("{what}: too many (at most {max})");
     }
-    a.iter().map(|x| x.as_str().map(|s| s.trim().to_string()).ok_or_else(|| anyhow!("{what} に文字列でないものがある"))).collect()
+    a.iter().map(|x| x.as_str().map(|s| s.trim().to_string()).ok_or_else(|| anyhow!("{what} contains a non-string"))).collect()
 }
 
-/// `[[device]]` の 1 件を書く。手で書いた項目(ほかの種類の機材)もそのまま出せるように、表から組み立てる。
+/// Write one `[[device]]`. Built from the table so hand-written entries (other device kinds) come out unchanged.
 fn device_block(t: &toml::Table) -> String {
     let mut out = String::from("[[device]]\n");
     let first = ["id", "kind"];
@@ -605,8 +889,8 @@ fn device_block(t: &toml::Table) -> String {
     out
 }
 
-/// 選んだ機材を devices.toml に書く。Wi-Fi と HackRF の項目だけを入れ替え、ほかの種類の項目は残す。
-/// ドライバ名と MAC は、ブラウザから受け取らず、ここで sysfs から読み直す。
+/// Write the chosen devices to devices.toml. Only Wi-Fi and HackRF entries are replaced; other kinds are kept.
+/// Driver name and MAC are not taken from the browser: they are re-read from sysfs here.
 pub fn write_devices(ctx: &Ctx, body: &Value) -> Result<Value> {
     let p = ctx.paths();
     let ifaces = str_list(&body["wifi"], "wifi", 8)?;
@@ -616,12 +900,12 @@ pub fn write_devices(ctx: &Ctx, body: &Value) -> Result<Value> {
     let old = device_rows(&p.devices);
     let keep: Vec<&toml::Table> = old.iter().filter(|r| !matches!(s(r, "kind"), "wifi_monitor" | "hackrf")).collect();
     let mut text = String::from(
-        "# 核の下につながる機材。`yatimata setup` が書いた。\n# expect_* は取り違えの防止。ドライバ名と MAC が一致しないとき、核はその機材を使わない。\n",
+        "# Devices under the kernel. Written by `yatimata setup`.\n# expect_* guards against mix-ups: when driver or MAC differ, the kernel will not use the device.\n",
     );
     for (i, iface) in ifaces.iter().enumerate() {
-        let w = found.iter().find(|w| &w.iface == iface).ok_or_else(|| anyhow!("Wi-Fi アダプタ {iface} が見つからない"))?;
+        let w = found.iter().find(|w| &w.iface == iface).ok_or_else(|| anyhow!("Wi-Fi adapter {iface} not found"))?;
         if let Some(why) = &w.busy {
-            bail!("{iface} は選べない: {why}");
+            bail!("{iface} cannot be selected: {why}");
         }
         let mut t = toml::Table::new();
         t.insert("id".into(), format!("wifi{i}").into());
@@ -632,46 +916,46 @@ pub fn write_devices(ctx: &Ctx, body: &Value) -> Result<Value> {
             t.insert("expect_driver".into(), w.driver.clone().into());
         }
         t.insert("expect_mac".into(), w.mac.clone().into());
-        text.push_str("\n# USB Wi-Fi アダプタ。モニターモードで受信専用。\n");
+        text.push_str("\n# USB Wi-Fi adapter. Monitor mode, receive only.\n");
         text.push_str(&device_block(&t));
     }
     for (i, serial) in serials.iter().enumerate() {
         if !sdr.contains(serial) {
-            bail!("HackRF One {serial} が見つからない");
+            bail!("HackRF One {serial} not found");
         }
         let mut t = toml::Table::new();
         t.insert("id".into(), format!("sdr{i}").into());
         t.insert("kind".into(), "hackrf".into());
         t.insert("serial".into(), serial.clone().into());
-        text.push_str("\n# HackRF One。受信専用。\n");
+        text.push_str("\n# HackRF One. Receive only.\n");
         text.push_str(&device_block(&t));
     }
     for r in keep {
         text.push('\n');
         text.push_str(&device_block(r));
     }
-    DeviceRegistry::parse(&text, &p.base).context("書こうとした機材の設定が通らない")?;
+    DeviceRegistry::parse(&text, &p.base).context("the device config to be written does not parse")?;
     let made = init_files(&p)?;
     let backup = write_file(&p.devices, &text)?;
     Ok(json!({"written": "devices.toml", "backup": backup, "created": made}))
 }
 
-/// 許可範囲を書く。対象と電波の範囲だけを入れ替え、上限・要件・復旧手順・表示名は残す。
-/// 新しく作るときの副作用の上限は "passive"(受信専用)。
+/// Write the scope. Only targets and radio ranges are replaced; limits, properties, reset procedures and display names are kept.
+/// A newly created scope gets the effect ceiling "passive" (receive-only).
 pub fn write_scope(ctx: &Ctx, body: &Value) -> Result<Value> {
     if body["authorized"] != json!(true) {
-        bail!("自分が検査する権限を持つ機材だけを書いた、という確認が要る");
+        bail!("Confirm that you are authorized to test everything listed");
     }
     let p = ctx.paths();
     let mac_list = |v: &Value, what: &str| -> Result<Vec<toml::Value>> {
-        str_list(v, what, 64)?.iter().map(|m| util::normalize_mac(m).map(|m| toml::Value::String(m.to_ascii_uppercase())).ok_or_else(|| anyhow!("{what} に MAC アドレスでないものがある: {m:?}"))).collect()
+        str_list(v, what, 64)?.iter().map(|m| util::normalize_mac(m).map(|m| toml::Value::String(m.to_ascii_uppercase())).ok_or_else(|| anyhow!("{what}: not a MAC address: {m:?}"))).collect()
     };
     let bssid = mac_list(&body["bssid"], "BSSID")?;
     let mac = mac_list(&body["mac"], "MAC")?;
     let channels: Vec<toml::Value> = match &body["channels"] {
         Value::Null => vec![],
-        Value::Array(a) => a.iter().map(|c| c.as_i64().map(toml::Value::Integer).ok_or_else(|| anyhow!("チャンネルは数で渡す"))).collect::<Result<_>>()?,
-        _ => bail!("チャンネルは並びで渡す"),
+        Value::Array(a) => a.iter().map(|c| c.as_i64().map(toml::Value::Integer).ok_or_else(|| anyhow!("Channels must be numbers"))).collect::<Result<_>>()?,
+        _ => bail!("Channels must be a list"),
     };
     let ranges: Vec<toml::Value> = match &body["sdr_rx_mhz"] {
         Value::Null => vec![],
@@ -679,20 +963,20 @@ pub fn write_scope(ctx: &Ctx, body: &Value) -> Result<Value> {
             .iter()
             .map(|r| match (r[0].as_f64(), r[1].as_f64()) {
                 (Some(lo), Some(hi)) => Ok(toml::Value::Array(vec![toml::Value::Float(lo), toml::Value::Float(hi)])),
-                _ => Err(anyhow!("受信の範囲は [下限, 上限](MHz)で渡す")),
+                _ => Err(anyhow!("Ranges must be [low, high] in MHz")),
             })
             .collect::<Result<_>>()?,
-        _ => bail!("受信の範囲は並びで渡す"),
+        _ => bail!("Ranges must be a list"),
     };
     let mut doc = match std::fs::read_to_string(&p.scope) {
-        Ok(t) => toml::from_str::<toml::Table>(&t).context("いまの scope.toml を読めない。手で直すか、退けてからやり直すこと")?,
+        Ok(t) => toml::from_str::<toml::Table>(&t).context("cannot read the current scope.toml. Fix it by hand or move it away, then retry")?,
         Err(_) => toml::Table::new(),
     };
     let table = |doc: &mut toml::Table, k: &str| -> Result<()> {
         if !doc.contains_key(k) {
             doc.insert(k.to_string(), toml::Value::Table(toml::Table::new()));
         }
-        doc[k].as_table().map(|_| ()).ok_or_else(|| anyhow!("scope.toml の {k} が表でない"))
+        doc[k].as_table().map(|_| ()).ok_or_else(|| anyhow!("{k} in scope.toml is not a table"))
     };
     for k in ["targets", "radio", "limits", "data"] {
         table(&mut doc, k)?;
@@ -715,20 +999,13 @@ pub fn write_scope(ctx: &Ctx, body: &Value) -> Result<Value> {
             l.insert(k.into(), v.into());
         }
     }
-    // モニターで、対象のほかに見せてよいもの。画面から渡されたときだけ書き換える。
-    for (key, field) in [("monitor_wifi_survey", "wifi_survey"), ("monitor_ble_adv", "ble_adv")] {
-        if let Some(on) = body[key].as_bool() {
-            table(&mut doc, "monitor")?;
-            doc["monitor"].as_table_mut().unwrap().insert(field.into(), on.into());
-        }
-    }
     let d = doc["data"].as_table_mut().unwrap();
     if !d.contains_key("default_class") {
         d.insert("default_class".into(), "restricted".into());
     }
     let text = format!(
-        "# 許可範囲。オペレーターが書く。モデルには書けない。`yatimata setup` が書いた。\n# ここに無い対象・帯域・副作用は、モデルの判断に関係なく機械的に拒否される。\n# 書いてよいのは、自分が検査する権限を持つ機材だけ。\n\n{}",
-        toml::to_string(&doc).context("許可範囲を書き出せない")?
+        "# Scope. Written by the operator, never by a model. Written by `yatimata setup`.\n# Any target, band or effect not listed here is refused mechanically, whatever a model decides.\n# List only equipment you are authorized to test.\n\n{}",
+        toml::to_string(&doc).context("cannot serialize the scope")?
     );
     Scope::parse(&text)?;
     let made = init_files(&p)?;
@@ -736,24 +1013,167 @@ pub fn write_scope(ctx: &Ctx, body: &Value) -> Result<Value> {
     Ok(json!({"written": "scope.toml", "backup": backup, "created": made}))
 }
 
-/// モデルの割り当てを、ひな形(Sign in with ChatGPT で 3 役とアシスタント)から書く。
-/// すでにあるときは、`replace` を付けたときだけ置き換える。
+// ---------- API keys ----------
+//
+// Keys live in `keys/<name>.key` (readable by this user only; the Model Gateway runs as root and can read them).
+// Config files never hold a key: they point to it with `auth_file = "keys/<name>.key"`.
+// Worker and verifier processes are sandboxed and cannot read this directory. The key itself never appears on screen or in records.
+
+/// Key names (one per provider choice). `compat` is any other endpoint that speaks the OpenAI format (DeepSeek and so on).
+const KEY_NAMES: [&str; 3] = ["openai", "anthropic", "compat"];
+
+fn key_path(base: &Path, name: &str) -> Result<PathBuf> {
+    if !KEY_NAMES.contains(&name) {
+        bail!("invalid key name");
+    }
+    Ok(base.join("keys").join(format!("{name}.key")))
+}
+
+/// Store a key. Only its shape is checked (8 to 512 ASCII characters, no whitespace or control characters).
+fn store_key(base: &Path, name: &str, key: &str) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    let key = key.trim();
+    if key.len() < 8 || key.len() > 512 || !key.bytes().all(|b| b.is_ascii_graphic()) {
+        // The key itself is never put in an error message.
+        bail!("The API key is malformed (8 to 512 characters, no whitespace)");
+    }
+    let path = key_path(base, name)?;
+    let dir = path.parent().unwrap();
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+    let tmp = dir.join(format!(".{name}.key.tmp-{}", std::process::id()));
+    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp).with_context(|| format!("cannot write {}", tmp.display()))?;
+    f.write_all(key.as_bytes())?;
+    f.write_all(b"\n")?;
+    f.sync_all().ok();
+    std::fs::rename(&tmp, &path).with_context(|| format!("cannot move {} into place", path.display()))?;
+    Ok(())
+}
+
+/// Whether a key is stored. The contents are not read.
+fn key_registered(base: &Path, name: &str) -> bool {
+    key_path(base, name).ok().and_then(|p| std::fs::metadata(p).ok()).map(|m| m.len() > 0).unwrap_or(false)
+}
+
+/// Key status for the console. Only keys that the model manifest points to as `keys/<name>.key`.
+fn key_status(p: &Paths) -> Vec<Value> {
+    let Some(m) = std::fs::read_to_string(&p.models).ok().and_then(|t| Manifest::parse(&t).ok()) else { return vec![] };
+    KEY_NAMES
+        .iter()
+        .filter_map(|name| {
+            let file = format!("keys/{name}.key");
+            let users: Vec<&str> = m.models.iter().filter(|d| d.auth_file.as_deref() == Some(file.as_str())).map(|d| d.id.as_str()).collect();
+            (!users.is_empty()).then(|| json!({"name": name, "registered": key_registered(&p.cred, name), "models": users}))
+        })
+        .collect()
+}
+
+/// Store, replace or delete a key (an empty `key` deletes it).
+pub fn write_key(ctx: &Ctx, body: &Value) -> Result<Value> {
+    let p = ctx.paths();
+    let name = body["name"].as_str().unwrap_or("");
+    match body["key"].as_str().map(str::trim).filter(|k| !k.is_empty()) {
+        Some(k) => {
+            store_key(&p.cred, name, k)?;
+            Ok(json!({"written": format!("keys/{name}.key")}))
+        }
+        None => {
+            std::fs::remove_file(key_path(&p.cred, name)?).ok();
+            Ok(json!({"written": format!("keys/{name}.key (deleted)")}))
+        }
+    }
+}
+
+/// Whether the value can be passed as a model name. It is handed to the provider as is, so only the character set is checked.
+fn model_name(v: &Value, what: &str) -> Result<String> {
+    let name = v.as_str().map(str::trim).unwrap_or("");
+    if name.is_empty() || name.len() > 80 || !name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':' | '/')) {
+        bail!("{what} model name is empty or has invalid characters");
+    }
+    Ok(name.to_string())
+}
+
+/// Write an assignment that uses an API key. Planner and worker share one model; the verifier gets a different one.
+/// The key goes in `keys/`; the manifest only records where it is.
+fn write_models_api(ctx: &Ctx, body: &Value) -> Result<Value> {
+    let p = ctx.paths();
+    let provider = body["provider"].as_str().unwrap_or("");
+    let given = body["endpoint"].as_str().map(str::trim).filter(|e| !e.is_empty());
+    // The endpoint is fixed for OpenAI and Anthropic. Only the compatible choice takes a URL.
+    let (kind, endpoint, scheme) = match provider {
+        "anthropic" => ("anthropic", "https://api.anthropic.com/v1/messages".to_string(), None),
+        "openai" => ("openai_compat", "https://api.openai.com/v1/chat/completions".to_string(), Some("bearer")),
+        "compat" => ("openai_compat", given.ok_or_else(|| anyhow!("Enter the endpoint URL (for example https://api.deepseek.com/chat/completions)"))?.to_string(), Some("bearer")),
+        _ => bail!("The provider must be openai, anthropic or compat"),
+    };
+    if endpoint.len() > 200 || !endpoint.starts_with("https://") || endpoint.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        bail!("The endpoint URL is invalid (it must start with https:// and point at chat/completions)");
+    }
+    let worker = model_name(&body["worker_model"], "Worker")?;
+    let verifier = model_name(&body["verifier_model"], "Verifier")?;
+    if worker == verifier {
+        bail!("The verifier must use a different model from the worker (the same model is not an independent check)");
+    }
+    let key = body["key"].as_str().map(str::trim).filter(|k| !k.is_empty());
+    if key.is_none() && !key_registered(&p.cred, provider) {
+        bail!("Enter the API key");
+    }
+    let model = |id: &str, api: &str| -> toml::Value {
+        let mut t = toml::Table::new();
+        t.insert("id".into(), id.into());
+        t.insert("provider".into(), kind.into());
+        // The family is derived from the model name, so the same model always has the same family.
+        t.insert("family".into(), format!("{provider}:{api}").into());
+        t.insert("endpoint".into(), endpoint.clone().into());
+        t.insert("api_model".into(), api.into());
+        t.insert("auth_file".into(), format!("keys/{provider}.key").into());
+        if let Some(s) = scheme {
+            t.insert("auth_scheme".into(), s.into());
+        }
+        t.insert("max_data_class".into(), "restricted".into());
+        toml::Value::Table(t)
+    };
+    let mut roles = toml::Table::new();
+    for (role, id) in [("planner", "api-worker"), ("worker", "api-worker"), ("verifier", "api-verifier"), ("assistant", "api-worker")] {
+        roles.insert(role.into(), toml::Value::Array(vec![id.into()]));
+    }
+    let mut doc = toml::Table::new();
+    doc.insert("roles".into(), toml::Value::Table(roles));
+    doc.insert("model".into(), toml::Value::Array(vec![model("api-worker", &worker), model("api-verifier", &verifier)]));
+    let text = format!(
+        "# Model manifest. Written by the settings page. The annotated template is config.example/models.toml.\n# No credentials in this file. The API key is in keys/{provider}.key and only the Model Gateway reads it.\n\n{}",
+        toml::to_string(&doc)?
+    );
+    Manifest::parse(&text)?;
+    if let Some(k) = key {
+        store_key(&p.cred, provider, k)?;
+    }
+    let made = init_files(&p)?;
+    let backup = write_file(&p.models, &text)?;
+    Ok(json!({"written": "models.toml", "backup": backup, "created": made}))
+}
+
+/// Write the model assignments from the template (Sign in with ChatGPT for the three roles and the assistant).
+/// When the file exists, it is replaced only when `replace` is set.
 pub fn write_models(ctx: &Ctx, body: &Value) -> Result<Value> {
     let p = ctx.paths();
     if p.models.exists() && body["replace"] != json!(true) {
-        bail!("models.toml がすでにある。置き換えるなら、置き換えを選ぶこと");
+        bail!("models.toml already exists. Choose replace to overwrite it");
     }
-    let mut doc: toml::Table = toml::from_str(EX_MODELS).context("ひな形が読めない")?;
-    // 役ごとのモデル名を変えたいとき。名前はそのまま接続先に渡すだけなので、文字の種類だけ確かめる。
+    if body["mode"] == json!("api") {
+        return write_models_api(ctx, body);
+    }
+    let mut doc: toml::Table = toml::from_str(EX_MODELS).context("cannot read the template")?;
+    // Optional model name per role. As in `model_name`, only the character set is checked.
     if let Some(names) = body["api_models"].as_object() {
-        let list = doc.get_mut("model").and_then(|m| m.as_array_mut()).ok_or_else(|| anyhow!("ひな形に model がない"))?;
+        let list = doc.get_mut("model").and_then(|m| m.as_array_mut()).ok_or_else(|| anyhow!("the template has no model"))?;
         for (id, name) in names {
             let name = name.as_str().map(str::trim).unwrap_or("");
             if name.is_empty() {
                 continue;
             }
             if name.len() > 80 || !name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':' | '/')) {
-                bail!("モデル名に使えない文字がある: {name:?}");
+                bail!("The model name has invalid characters: {name:?}");
             }
             if let Some(m) = list.iter_mut().filter_map(|m| m.as_table_mut()).find(|m| m.get("id").and_then(|v| v.as_str()) == Some(id.as_str())) {
                 m.insert("api_model".into(), name.into());
@@ -762,7 +1182,7 @@ pub fn write_models(ctx: &Ctx, body: &Value) -> Result<Value> {
     }
     let changed = body["api_models"].as_object().map(|o| o.values().any(|v| v.as_str().map(|s| !s.trim().is_empty()).unwrap_or(false))).unwrap_or(false);
     let text = if changed {
-        format!("# モデルの割り当て表。`yatimata setup` が書いた。説明つきのひな形は config.example/models.toml。\n# 認証情報はこのファイルに書かない。\n\n{}", toml::to_string(&doc)?)
+        format!("# Model manifest. Written by `yatimata setup`. The annotated template is config.example/models.toml.\n# No credentials in this file.\n\n{}", toml::to_string(&doc)?)
     } else {
         EX_MODELS.to_string()
     };
@@ -772,21 +1192,21 @@ pub fn write_models(ctx: &Ctx, body: &Value) -> Result<Value> {
     Ok(json!({"written": "models.toml", "backup": backup, "created": made}))
 }
 
-/// ひな形のモデル(画面の入力欄の初期値)。
+/// Models in the template (initial values for the form).
 pub fn model_template() -> Value {
     let m = Manifest::parse(EX_MODELS).ok();
     json!(m.map(|m| m.models.iter().map(|d| json!({"id": d.id, "api_model": d.api_model.clone().unwrap_or_else(|| d.id.clone()), "family": d.family})).collect::<Vec<_>>()).unwrap_or_default())
 }
 
-/// `yatimata doctor` の出力。
+/// Output of `yatimata doctor`.
 pub fn doctor(ctx: &Ctx) -> (String, bool) {
     let mut out = String::new();
     let mut all = true;
     for st in steps(ctx) {
         let mark = match st["state"].as_str() {
-            Some("ok") => "済",
-            Some("warn") => "注",
-            _ => "未",
+            Some("ok") => "ok",
+            Some("warn") => "!!",
+            _ => "--",
         };
         if st["state"] != "ok" {
             all = false;
@@ -824,8 +1244,123 @@ mod tests {
         Config::parse(EX_HARNESS, Path::new("/x")).unwrap();
         Manifest::parse(EX_MODELS).unwrap();
         crate::scope::Approvals::parse(EX_APPROVALS).unwrap();
-        // ひな形の許可範囲は対象が空なので、そのままでは通らない(既定で全許可にしない)。
+        // The template scope has no targets, so it does not parse as is (nothing is allowed by default).
         assert!(Scope::parse(include_str!("../config.example/scope.toml")).is_err());
+    }
+
+    #[test]
+    fn api_keys_are_stored_apart_from_the_config_and_never_echoed() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tmp("keys");
+        let c = ctx(&d);
+        let secret = "sk-test-0123456789abcdef";
+        let body = json!({"mode": "api", "provider": "anthropic", "worker_model": "model-a", "verifier_model": "model-b", "key": secret});
+        let r = write_models(&c, &body).unwrap();
+        let models = std::fs::read_to_string(d.join("config/models.toml")).unwrap();
+        assert!(!models.contains(secret) && models.contains("keys/anthropic.key"));
+        assert!(!r.to_string().contains(secret) && !state(&c).to_string().contains(secret));
+        assert_eq!(std::fs::read_to_string(d.join("keys/anthropic.key")).unwrap().trim(), secret);
+        assert_eq!(std::fs::metadata(d.join("keys/anthropic.key")).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::metadata(d.join("keys")).unwrap().permissions().mode() & 0o777, 0o700);
+        let m = Manifest::parse(&models).unwrap();
+        assert_eq!((m.worker.len(), m.verifier.len()), (1, 1));
+        assert_eq!((state(&c)["keys"][0]["name"].as_str(), state(&c)["keys"][0]["registered"].as_bool()), (Some("anthropic"), Some(true)));
+        // The same model cannot be the verifier. Nothing is written without a key. A malformed key is not stored.
+        let mut same = body.clone();
+        same["verifier_model"] = json!("model-a");
+        same["replace"] = json!(true);
+        assert!(write_models(&c, &same).is_err());
+        let d2 = tmp("keys2");
+        let no_key = json!({"mode": "api", "provider": "openai", "worker_model": "a", "verifier_model": "b"});
+        assert!(write_models(&ctx(&d2), &no_key).is_err());
+        assert!(write_key(&c, &json!({"name": "anthropic", "key": "has space in it"})).is_err());
+        assert!(write_key(&c, &json!({"name": "../x", "key": "0123456789"})).is_err());
+        // Another compatible endpoint: a URL is required, and the key is stored under its own name.
+        let d3 = tmp("keys3");
+        let compat = json!({"mode": "api", "provider": "compat", "worker_model": "m-chat", "verifier_model": "m-reasoner", "key": "sk-compat-0123456789"});
+        assert!(write_models(&ctx(&d3), &compat).is_err(), "not written without a URL");
+        let mut with_url = compat.clone();
+        with_url["endpoint"] = json!("http://example.com/v1/chat/completions");
+        assert!(write_models(&ctx(&d3), &with_url).is_err(), "not written for an unencrypted endpoint");
+        with_url["endpoint"] = json!("https://api.deepseek.com/chat/completions");
+        write_models(&ctx(&d3), &with_url).unwrap();
+        let m3 = Manifest::parse(&std::fs::read_to_string(d3.join("config/models.toml")).unwrap()).unwrap();
+        assert!(m3.models.iter().all(|x| x.provider == "openai_compat" && x.endpoint.as_deref() == Some("https://api.deepseek.com/chat/completions") && x.auth_file.as_deref() == Some("keys/compat.key")));
+        assert!(d3.join("keys/compat.key").is_file() && !d3.join("keys/openai.key").exists());
+        std::fs::remove_dir_all(&d3).ok();
+        // It can be deleted.
+        write_key(&c, &json!({"name": "anthropic", "key": ""})).unwrap();
+        assert_eq!(state(&c)["keys"][0]["registered"], json!(false));
+        std::fs::remove_dir_all(&d).ok();
+        std::fs::remove_dir_all(&d2).ok();
+    }
+
+    #[test]
+    fn console_language_is_switched_in_place() {
+        let d = tmp("lang");
+        let c = ctx(&d);
+        assert_eq!(console_lang(&c), "en");
+        assert!(write_lang(&c, &json!({"lang": "fr"})).is_err());
+        write_lang(&c, &json!({"lang": "ja"})).unwrap();
+        assert_eq!(console_lang(&c), "ja");
+        let before = std::fs::read_to_string(d.join("config/harness.toml")).unwrap();
+        write_lang(&c, &json!({"lang": "en"})).unwrap();
+        let after = std::fs::read_to_string(d.join("config/harness.toml")).unwrap();
+        // Only the one line changes; the rest of the file (comments included) is kept.
+        assert_eq!(before.lines().count(), after.lines().count());
+        assert_eq!(before.lines().zip(after.lines()).filter(|(a, b)| a != b).count(), 1);
+        assert_eq!(state_global(&c)["lang"], json!("en"));
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn projects_are_created_empty_and_renamed_in_place() {
+        let d = tmp("proj");
+        assert!(create_project(&d, " ", true).is_err());
+        assert!(create_project(&d, "a\nb", true).is_err());
+        // The ID comes from the name. Equal names do not collide. main / demo and names without ASCII letters or digits get another ID.
+        let (id, c) = create_project(&d, "Lab A / 2.4GHz", true).unwrap();
+        assert_eq!(id, "lab-a-2-4ghz");
+        assert_eq!(create_project(&d, "Lab A / 2.4GHz", true).unwrap().0, "lab-a-2-4ghz-2");
+        for name in ["main", "demo", "研究室", "../x"] {
+            let (id, _) = create_project(&d, name, true).unwrap();
+            assert!(crate::scope::is_plain_id(&id) && !matches!(id.as_str(), "main" | "demo") && d.join("projects").join(&id).is_dir(), "{name} -> {id}");
+        }
+        assert_eq!(project_name(&c).as_deref(), Some("Lab A / 2.4GHz"));
+        // Without the default settings, the project keeps its own devices and models (and credentials).
+        let (own_id, own) = create_project(&d, "Own settings", false).unwrap();
+        let own_cfg = Config::load(&own.config).unwrap();
+        let own_dir = d.join("projects").join(&own_id);
+        assert_eq!((own_cfg.bin_dir.clone(), own_cfg.devices_path.clone(), own_cfg.models_path.clone(), own_cfg.cred_base()), (d.join("bin"), own_dir.join("config/devices.toml"), own_dir.join("config/models.toml"), own_dir.clone()));
+        let own_steps: Vec<String> = state(&own)["steps"].as_array().unwrap().iter().filter_map(|s| s["id"].as_str().map(str::to_string)).collect();
+        assert_eq!(own_steps, ["devices", "scope", "models", "start"]);
+        // Binaries, devices, models and credentials are the global ones; scope and records are the project's own.
+        let cfg = Config::load(&c.config).unwrap();
+        assert_eq!((cfg.bin_dir.clone(), cfg.devices_path.clone(), cfg.models_path.clone(), cfg.cred_base()), (d.join("bin"), d.join("config/devices.toml"), d.join("config/models.toml"), d.clone()));
+        assert_eq!((cfg.scope_path.clone(), cfg.data_dir.clone()), (d.join("projects/lab-a-2-4ghz/config/scope.toml"), d.join("projects/lab-a-2-4ghz/data")));
+        let all = steps(&c);
+        let shared: Vec<&str> = all.iter().filter(|s| s["shared"] == json!(true)).filter_map(|s| s["id"].as_str()).collect();
+        assert_eq!(shared, ["devices", "models"]);
+        // Steps shown in the console: scope and start for a project; devices, models and monitor for global settings.
+        let ids = |v: &Value| -> Vec<String> { v["steps"].as_array().unwrap().iter().filter_map(|s| s["id"].as_str().map(str::to_string)).collect() };
+        let st = state(&c);
+        assert_eq!(ids(&st), ["scope", "start"]);
+        assert_eq!(st["usesGlobal"], json!(true));
+        assert_eq!(ids(&state_global(&ctx(&d))), ["devices", "models", "general", "monitor"]);
+        // A layout that does not borrow global settings shows devices and models on its own page too.
+        assert_eq!(ids(&state(&ctx(&d))), ["devices", "scope", "models", "start"]);
+        // Only the skeleton is created: no scope, no devices, and no half-made directory left behind.
+        assert!(!d.join("projects/lab-a-2-4ghz/config/scope.toml").exists());
+        assert!(std::fs::read_dir(d.join("projects")).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().starts_with('.')));
+        // Renaming keeps the other settings and comments.
+        let before = std::fs::read_to_string(&c.config).unwrap();
+        assert_eq!(rename_project(&c, "ひき\"つぎ").unwrap(), "ひき\"つぎ");
+        let after = std::fs::read_to_string(&c.config).unwrap();
+        assert_eq!(project_name(&c).as_deref(), Some("ひき\"つぎ"));
+        assert_eq!(before.lines().count(), after.lines().count());
+        assert!(rename_project(&c, "a\nb").is_err());
+        assert!(rename_project(&ctx(&d.join("none")), "x").is_err());
+        std::fs::remove_dir_all(&d).ok();
     }
 
     #[test]
@@ -840,21 +1375,21 @@ mod tests {
     fn receive_only_scope_needs_no_target_but_is_never_empty() {
         let d = tmp("rxonly");
         let c = ctx(&d);
-        // HackRF だけで始める人: 対象は無く、受信してよい範囲だけ。
+        // Starting with a HackRF only: no targets, just a receive range.
         write_scope(&c, &json!({"sdr_rx_mhz": [[2400, 2483.5]], "authorized": true})).unwrap();
         let sc = Scope::parse(&std::fs::read_to_string(d.join("config/scope.toml")).unwrap()).unwrap();
         assert!(sc.bssid.is_empty() && sc.sdr_rx_mhz.len() == 1);
         assert_eq!(sc.max_effect.as_str(), "passive");
-        assert!(!sc.monitor_wifi_survey && !sc.monitor_ble_adv, "モニターの追加の許しは、既定では付けない");
-        write_scope(&c, &json!({"sdr_rx_mhz": [[2400, 2483.5]], "monitor_wifi_survey": true, "monitor_ble_adv": true, "authorized": true})).unwrap();
-        let sc = Scope::parse(&std::fs::read_to_string(d.join("config/scope.toml")).unwrap()).unwrap();
-        assert!(sc.monitor_wifi_survey && sc.monitor_ble_adv);
-        // 渡さなければ、前の設定のまま。
-        write_scope(&c, &json!({"sdr_rx_mhz": [[2400, 2483.5]], "authorized": true})).unwrap();
-        assert!(Scope::parse(&std::fs::read_to_string(d.join("config/scope.toml")).unwrap()).unwrap().monitor_ble_adv);
-        // 対象も範囲も無いものは、書かない。
+        // Monitor settings are global (config/monitor.toml), not part of a project's scope.
+        assert!(write_monitor(&c, &json!({"channels": [1, 6], "rx_mhz": [[2400, 2483.5]], "survey": true})).is_err(), "needs the confirmation");
+        write_monitor(&c, &json!({"channels": [1, 6], "rx_mhz": [[2400, 2483.5]], "survey": true, "ble_adv": true, "mine": ["aa:bb:cc:dd:ee:01"], "authorized": true})).unwrap();
+        let mc = crate::monitor::MonitorCfg::parse(&std::fs::read_to_string(d.join("config/monitor.toml")).unwrap()).unwrap();
+        assert_eq!((mc.channels.clone(), mc.survey, mc.ble_adv, mc.mine.len()), (vec![1, 6], true, true, 1));
+        assert!(write_monitor(&c, &json!({"channels": [200], "authorized": true})).is_err());
+        assert!(!std::fs::read_to_string(d.join("config/scope.toml")).unwrap().contains("[monitor]"));
+        // Nothing is written when there is neither a target nor a range.
         assert!(write_scope(&c, &json!({"authorized": true})).is_err());
-        // 公開版のビルドでは、手で上げた上限も、画面から書くときに passive へ戻す。
+        // In the public build, a ceiling raised by hand goes back to passive when the scope is written from the console.
         let p = d.join("config/scope.toml");
         let raised = std::fs::read_to_string(&p).unwrap().replace("max_effect = \"passive\"", "max_effect = \"modify\"");
         std::fs::write(&p, raised).unwrap();
@@ -876,7 +1411,7 @@ mod tests {
         assert!(r["created"].as_array().unwrap().iter().any(|f| f == "harness.toml"));
         let sc = Scope::parse(&std::fs::read_to_string(d.join("config/scope.toml")).unwrap()).unwrap();
         assert_eq!(sc.max_effect.as_str(), "passive");
-        // 承認は空のまま。
+        // Approvals stay empty.
         assert!(!std::fs::read_to_string(d.join("config/approvals.toml")).unwrap().contains("[[approval]]"));
         assert!(write_scope(&c, &json!({"bssid": ["nope"], "authorized": true})).is_err());
         std::fs::remove_dir_all(&d).ok();
@@ -896,7 +1431,7 @@ mod tests {
         assert!(r["backup"].is_string());
         let text = std::fs::read_to_string(d.join("config/scope.toml")).unwrap();
         let sc = Scope::parse(&text).unwrap();
-        // 上限は、模擬ターゲット入りのビルドでは残し、公開版(受信専用)では passive に戻す。
+        // The ceiling is kept in a build with the mock target and reset to passive in the public (receive-only) build.
         assert_eq!(sc.max_effect.as_str(), if passive_only() { "passive" } else { "modify" });
         assert!(sc.asset_ids().iter().any(|a| a == "lab:mock-dut-1"));
         assert_eq!(sc.names.get("lab:mock-dut-1").map(String::as_str), Some("模擬"));
@@ -912,7 +1447,7 @@ mod tests {
         std::fs::create_dir_all(d.join("config")).unwrap();
         std::fs::write(d.join("config/devices.toml"), "[[device]]\nid = \"mock-dut-1\"\nkind = \"lab_mock\"\ndir = \"run/mock-dut-1\"\n").unwrap();
         if passive_only() {
-            // 公開版には模擬ターゲットのドライバが無い。通らない設定は書かず、元の中身も変えない。
+            // The public build has no mock-target driver. A config that does not parse is not written, and the existing file is left alone.
             assert!(write_devices(&c, &json!({})).is_err());
         } else {
             write_devices(&c, &json!({})).unwrap();
@@ -941,7 +1476,7 @@ mod tests {
         let d = tmp("doctor");
         let (text, all) = doctor(&ctx(&d));
         assert!(!all);
-        assert!(text.contains("許可範囲") && text.contains("[未]"));
+        assert!(text.contains("Scope") && text.contains("[--]"));
         std::fs::remove_dir_all(&d).ok();
     }
 }

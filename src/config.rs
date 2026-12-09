@@ -1,7 +1,5 @@
-//! ハーネスの設定(harness.toml)。
-//!
-//! 役割とモデルの対応、予算、並列数などは設計に固定せず、ここに分ける(設計書 7.1)。
-//! 許可範囲と承認は別ファイルで、オペレーターだけが書く(scope モジュール)。
+//! Harness configuration (harness.toml): paths, limits, budgets and the like.
+//! The scope and approvals are separate files written only by the operator (the scope module).
 
 use crate::util;
 use anyhow::{bail, Context, Result};
@@ -34,22 +32,26 @@ struct File {
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct ProjectFile {
-    /// ダッシュボードに出すプロジェクトの名前。
     name: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct ConsoleFile {
-    /// 127.0.0.1 / localhost のほかに、実行画面を開いてよいホスト名(中継を前に置くとき)。
     #[serde(default)]
     hosts: Vec<String>,
+    /// Whether settings (project creation, devices, scope, models, API keys) may be written from the screen.
+    /// When false (default), only a page holding the key printed by `yatimata setup` (on this host's 127.0.0.1) may write.
+    #[serde(default)]
+    setup_writes: bool,
+    #[serde(default)]
+    lang: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct OperatorFile {
-    /// オペレーターとして扱うユーザー ID。核を systemd のサービスとして root で動かすときに使う。
+    /// Needed when the kernel runs as root as a systemd service.
     #[serde(default)]
     uids: Vec<u32>,
 }
@@ -103,17 +105,17 @@ struct BudgetFile {
     wall_time: Option<String>,
 }
 
-/// 段階比較(実験 A)のための切り替え(設計書 9 章)。完全版はすべて true。
+/// Switches for the staged (ablation) comparison. The full version has all of them true.
 #[derive(Debug, Clone, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Ablation {
-    /// A2: グラフによる状態管理。false にすると、計画役に過去の仕事と資産を見せない。
+    /// When false, the planner is not shown past jobs and assets.
     #[serde(default = "yes")]
     pub graph_state: bool,
-    /// A3: 役割の分離。false にすると、検証役を立てず候補を UNVERIFIED のまま残す。
+    /// When false, no verifier is started and candidates stay UNVERIFIED.
     #[serde(default = "yes")]
     pub role_separation: bool,
-    /// A4: 内部検証。false にすると、判定器による再現を行わない。
+    /// When false, no reproduction with the oracle is done.
     #[serde(default = "yes")]
     pub internal_verification: bool,
 }
@@ -130,15 +132,15 @@ impl Default for Ablation {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SandboxMode {
-    /// 隔離なし。開発とテスト専用。作業役の OS レベルの隔離は効かない。
+    /// No OS-level isolation of the worker. For development and tests only.
     None,
-    /// systemd-run による隔離(ネットワーク・デバイス・ホームを見せない)。
+    /// Isolation through systemd-run (network, devices and home are hidden).
     Systemd,
 }
 
 #[derive(Debug, Clone)]
 pub struct Config {
-    /// 相対パスの基準(harness.toml のあるディレクトリの親、またはプロジェクトの根)。
+    /// Base for relative paths (the parent of the directory holding harness.toml, or the project root).
     pub base: PathBuf,
     pub data_dir: PathBuf,
     pub run_dir: PathBuf,
@@ -149,41 +151,43 @@ pub struct Config {
     pub known_issues_path: PathBuf,
     pub oracles_path: PathBuf,
     pub bin_dir: PathBuf,
-    /// 作業役の並列数の上限(初期値 3)。
     pub max_parallel: usize,
-    /// 仕事 1 つの経過時間の上限(初期値 20 分)。
+    /// Upper limit of elapsed time per job.
     pub job_time_ms: i64,
-    /// 仕事 1 つが実機を占有できる時間の上限。
+    /// Upper limit of time one job may occupy a device.
     pub job_occupancy_ms: i64,
-    /// これを下回ったら取得を断る空き容量。
+    /// Free space below which captures are refused.
     pub min_free_bytes: u64,
-    /// 作業役がモデルとやり取りする回数の上限。
+    /// Upper limit of exchanges between a worker and its model.
     pub max_turns: u32,
-    /// Context Builder が組み立てる文脈の上限(概算トークン数)。
+    /// Upper limit of the context assembled by the Context Builder (approximate tokens).
     pub context_tokens: usize,
     pub sandbox: SandboxMode,
     pub sandbox_memory_max: String,
-    /// 決定的な事象の再現回数(最低 2)。
+    /// Number of reproductions for deterministic events (at least 2).
     pub deterministic_trials: u32,
-    /// 非決定的な事象について事前に登録する試行回数と合格基準。
+    /// Pre-registered number of trials and pass criterion for non-deterministic events.
     pub nondeterministic_trials: u32,
     pub pass_rate: f64,
-    /// 操作のあと、判定器の観測が届くのを待つ時間。
+    /// How long to wait for the oracle's observation after an operation.
     pub settle_ms: i64,
-    /// 実行全体の予算。独立した制約として持つ(設計書 5.2)。
+    /// Budget for the whole run, held as an independent constraint.
     pub device_time_ms: i64,
     pub model_tokens: i64,
     pub wall_time_ms: i64,
     pub ablation: Ablation,
-    /// 核と同じユーザーと root に加えて、オペレーターとして扱うユーザー ID。
+    /// User IDs treated as operators in addition to the kernel's own user and root.
     pub operator_uids: Vec<u32>,
-    /// 実行画面を開いてよい追加のホスト名(小文字、ポートなし)。
+    /// Host names besides 127.0.0.1 / localhost under which the console may be opened, for a relay in front (lowercase, no port).
     pub console_hosts: Vec<String>,
-    /// ダッシュボードに出すプロジェクトの名前。
+    pub console_setup_writes: bool,
+    /// Language of the console: "en" or "ja".
+    pub console_lang: String,
+    /// Project name shown on the dashboard.
     pub project_name: Option<String>,
 }
 
-/// 予算の固定配分(設計書 11 章)。予備実験用の初期値。
+/// Fixed budget split. Initial values for pilot experiments.
 pub mod split {
     pub const DEVICE_EXPLORE: f64 = 0.60;
     pub const DEVICE_VERIFY: f64 = 0.25;
@@ -195,19 +199,30 @@ pub mod split {
 }
 
 impl Config {
+    /// Root of where credentials (secrets/ and keys/) live: `<root>` for a manifest at `<root>/config/models.toml`, otherwise the manifest's directory.
+    /// A project that uses the global manifest therefore also uses the global login and API keys.
+    pub fn cred_base(&self) -> PathBuf {
+        let dir = self.models_path.parent().unwrap_or(&self.base);
+        if dir.file_name().map(|n| n == "config").unwrap_or(false) {
+            dir.parent().unwrap_or(dir).to_path_buf()
+        } else {
+            dir.to_path_buf()
+        }
+    }
+
     pub fn load(path: &Path) -> Result<Config> {
-        let text = std::fs::read_to_string(path).with_context(|| format!("設定が読めない: {}", path.display()))?;
-        // 設定ファイルが config/ の下にあれば、その親をプロジェクトの根とみなす。
+        let text = std::fs::read_to_string(path).with_context(|| format!("cannot read the configuration: {}", path.display()))?;
+        // If the configuration file is under config/, its parent is taken as the project root.
         let dir = path.canonicalize()?.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
         let base = if dir.file_name().map(|n| n == "config").unwrap_or(false) { dir.parent().unwrap().to_path_buf() } else { dir };
         Self::parse(&text, &base)
     }
 
     pub fn parse(text: &str, base: &Path) -> Result<Config> {
-        let f: File = toml::from_str(text).context("設定の書式が不正")?;
+        let f: File = toml::from_str(text).context("malformed configuration")?;
         let p = |v: &Option<String>, default: &str| -> PathBuf {
             let s = v.as_deref().unwrap_or(default);
-            // `..` を字面で畳む。隔離した作業役に見せる経路(BindPaths)は、畳んでいないと通らない。
+            // Fold `..` lexically. Paths shown to the isolated worker (BindPaths) are rejected unless folded.
             let joined = if Path::new(s).is_absolute() { PathBuf::from(s) } else { base.join(s) };
             let mut out = PathBuf::new();
             for c in joined.components() {
@@ -227,7 +242,7 @@ impl Config {
         let sandbox = match f.sandbox.mode.as_deref().unwrap_or("none") {
             "none" => SandboxMode::None,
             "systemd" => SandboxMode::Systemd,
-            other => bail!("sandbox.mode は \"none\" か \"systemd\": {other:?}"),
+            other => bail!("sandbox.mode must be \"none\" or \"systemd\": {other:?}"),
         };
         let cfg = Config {
             base: base.to_path_buf(),
@@ -257,43 +272,49 @@ impl Config {
             wall_time_ms: dur(&f.budget.wall_time, "2h", "budget.wall_time")?,
             ablation: f.ablation,
             operator_uids: f.operator.uids,
+            console_setup_writes: f.console.setup_writes,
+            console_lang: match f.console.lang.as_deref() {
+                None | Some("en") => "en".to_string(),
+                Some("ja") => "ja".to_string(),
+                Some(other) => bail!("console.lang must be \"en\" or \"ja\": {other:?}"),
+            },
             console_hosts: f.console.hosts.iter().map(|h| h.trim().to_ascii_lowercase()).collect(),
             project_name: f.project.name.map(|n| n.trim().chars().take(40).collect::<String>()).filter(|n| !n.is_empty()),
         };
         for h in &cfg.console_hosts {
             let ok = !h.is_empty() && h.len() <= 253 && h.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
             if !ok {
-                bail!("console.hosts の {h:?} はホスト名ではない(ポートや http:// は付けない)");
+                bail!("{h:?} in console.hosts is not a host name (no port, no http://)");
             }
         }
         if cfg.max_parallel == 0 || cfg.max_parallel > 16 {
-            bail!("limits.max_parallel は 1〜16");
+            bail!("limits.max_parallel must be 1-16");
         }
         if cfg.deterministic_trials < 2 {
-            bail!("verify.deterministic_trials は 2 以上(決定的な事象は最低 2 回再現する)");
+            bail!("verify.deterministic_trials must be at least 2 (deterministic events are reproduced at least twice)");
         }
         if cfg.nondeterministic_trials < 2 || !(0.0..=1.0).contains(&cfg.pass_rate) {
-            bail!("verify.nondeterministic_trials は 2 以上、verify.pass_rate は 0〜1");
+            bail!("verify.nondeterministic_trials must be at least 2 and verify.pass_rate between 0 and 1");
         }
         Ok(cfg)
     }
 
     pub fn kernel_socket(&self) -> PathBuf {
-        // 作業役の隔離環境に見せるのはこのディレクトリだけ。鍵や模擬ターゲットのソケットは置かない。
+        // This directory is all the isolated worker sees. No keys and no mock target sockets go here.
         self.run_dir.join("sock").join("kernel.sock")
     }
     pub fn gateway_socket(&self) -> PathBuf {
         self.run_dir.join("sock").join("gateway.sock")
     }
-    /// 核が生きていることを示すファイル。ウォッチドッグが見る。
+    /// File showing that the kernel is alive. Watched by the watchdog.
     pub fn heartbeat_path(&self) -> PathBuf {
         self.run_dir.join("kernel.heartbeat")
     }
-    /// 起動中の外部コマンドの PID を置く場所。
+    /// Where the PIDs of running external commands are kept.
     pub fn active_dir(&self) -> PathBuf {
         self.run_dir.join("active")
     }
-    /// 核と Model Gateway が共有する鍵。作業役には渡さない。
+    /// Key shared by the kernel and the Model Gateway. Never given to the worker.
     pub fn gateway_key_path(&self) -> PathBuf {
         self.run_dir.join("gateway.key")
     }
@@ -311,7 +332,6 @@ mod tests {
         assert_eq!(c.deterministic_trials, 2);
         assert_eq!(c.scope_path, PathBuf::from("/proj/config/scope.toml"));
         assert!(c.ablation.graph_state && c.ablation.role_separation && c.ablation.internal_verification);
-        // 親をたどる経路は畳まれる。
         let c = Config::parse("[paths]\nbin = \"../bin\"\n", Path::new("/srv/yati/demo")).unwrap();
         assert_eq!(c.bin_dir, PathBuf::from("/srv/yati/bin"));
         let sum = split::DEVICE_EXPLORE + split::DEVICE_VERIFY + split::DEVICE_RECOVERY;

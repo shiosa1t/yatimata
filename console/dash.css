@@ -1,5 +1,5 @@
-/* Yatimata ダッシュボード。実行画面と同じ決まり: 地は黒、面は #0A0A0A、角の丸みは 2px。
-   青は動いているもの。朱色は「核が止めた」数だけに使う。発見の状態は白の濃淡。 */
+/* Yatimata dashboard. Same rules as the run screen: black ground, #0A0A0A panels, corner radius 2px.
+   Blue is for what is running. Vermilion is used only for the "blocked by the kernel" count. Finding status is in shades of white. */
 :root {
   --bg: #000000;
   --panel: #0A0A0A;
@@ -22,20 +22,19 @@ a { color: inherit; text-decoration: none; }
 .mono { font-family: var(--mono); }
 
 header { display: flex; align-items: center; gap: 20px; height: 56px; }
-#logo { display: block; height: 24px; width: auto; image-rendering: pixelated; }
+/* The wordmark sits in the lower two thirds of the logo image; raise it 4px to line up with the text beside it. */
+#logo { display: block; height: 24px; width: auto; image-rendering: pixelated; transform: translateY(-4px); }
 .btn { display: inline-flex; align-items: center; height: 40px; padding: 0 18px; border-radius: var(--radius); background: var(--text); color: #000; font-weight: 700; font-size: 15px; white-space: nowrap; }
 .btn.ghost { background: transparent; color: var(--text); border: 1px solid var(--line-strong); font-weight: 500; }
 a:focus-visible { outline: 2px solid var(--pass); outline-offset: 2px; }
 .note { margin: 8px 0 0; min-height: 22px; font-size: 14px; color: var(--muted); }
 
-/* 全体の数字 */
 #totals { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; margin-top: 20px; }
 .stat { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 16px 20px; }
 .stat b { display: block; font-size: 34px; line-height: 42px; font-weight: 700; font-variant-numeric: tabular-nums; }
 .stat span { display: block; font-size: 14px; color: var(--muted); }
 .stat.live { border-color: var(--pass); }
 
-/* プロジェクト */
 #projects { display: flex; flex-direction: column; gap: 20px; margin-top: 12px; }
 .project { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); }
 .project.live { border-color: var(--line-strong); }
@@ -46,7 +45,7 @@ a:focus-visible { outline: 2px solid var(--pass); outline-offset: 2px; }
 .tag.off { border-color: var(--line); color: var(--muted); }
 .project .meta { font-size: 14px; color: var(--muted); white-space: nowrap; }
 
-/* 動いている実行 */
+/* The active run */
 .now { display: block; margin: 0 24px 18px; padding: 14px 16px; background: #000; border: 1px solid var(--pass); border-radius: var(--radius); }
 .now .line { display: flex; align-items: baseline; gap: 16px; }
 .now .goal { flex: 1 1 0; min-width: 0; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -54,12 +53,11 @@ a:focus-visible { outline: 2px solid var(--pass); outline-offset: 2px; }
 .bar { height: 4px; margin-top: 10px; background: var(--line); border-radius: var(--radius); overflow: hidden; }
 .bar i { display: block; height: 100%; width: 100%; background: var(--pass); transform-origin: 0 50%; }
 
-/* 起動していないとき */
+/* When not running */
 .down { margin: 0 24px 20px; font-size: 14px; color: var(--muted); }
 .down code { display: inline-block; margin-left: 8px; padding: 4px 10px; background: #000; border: 1px solid var(--line); border-radius: var(--radius); font-family: var(--mono); color: var(--text); user-select: all; }
 
-/* 実行の履歴 */
-/* 列の幅は、どのプロジェクトの表でも同じにする。 */
+/* Run history. Column widths are the same in every project's table. */
 table { width: 100%; border-collapse: collapse; font-size: 14px; table-layout: fixed; }
 th.c-when { width: 132px; }
 th.c-state { width: 110px; }
@@ -86,3 +84,28 @@ td.stops.has a { color: var(--stop); }
   th.opt, td.opt { display: none; }
   td.goal { width: auto; }
 }
+
+.ico { flex: none; margin-right: 8px; }
+
+/* Creating and renaming projects, starting runs */
+button.btn { border: 0; font: inherit; font-weight: 700; font-size: 15px; cursor: pointer; }
+button.btn.ghost { border: 1px solid var(--line-strong); font-weight: 500; }
+#create { margin-top: 24px; }
+#createForm { display: flex; align-items: flex-end; gap: 12px; flex-wrap: wrap; margin-top: 12px; padding: 16px 20px; background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); }
+#createForm[hidden] { display: none; }
+#createForm label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: var(--muted); }
+input[type="text"] { height: 40px; min-width: 240px; padding: 0 12px; background: #000; border: 1px solid var(--line-strong); border-radius: var(--radius); color: var(--text); font: inherit; font-size: 15px; }
+input[type="text"]:focus-visible, button:focus-visible { outline: 2px solid var(--pass); outline-offset: 2px; }
+.project h2 { display: flex; align-items: center; gap: 8px; }
+.rename { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; padding: 0; background: transparent; border: 1px solid transparent; border-radius: var(--radius); color: var(--muted); cursor: pointer; }
+.rename:hover { border-color: var(--line-strong); color: var(--text); }
+.renameForm { display: flex; align-items: center; gap: 8px; }
+.down code + code, .down .second { display: block; margin-top: 8px; }
+[hidden] { display: none !important; }
+a.btn svg { flex: none; margin-right: 8px; }
+.empty code { padding: 2px 8px; background: #000; border: 1px solid var(--line); border-radius: var(--radius); font-family: var(--mono); color: var(--text); user-select: all; }
+.runForm { display: flex; gap: 12px; margin: 0 24px 16px; }
+.runForm input[type="text"] { flex: 1 1 0; min-width: 0; }
+#createForm label.check { flex-direction: row; align-items: center; gap: 8px; height: 40px; color: var(--text); font-size: 14px; }
+#createForm label.check input { width: 16px; height: 16px; accent-color: var(--pass); }
+.project .confirm { display: inline-flex; align-items: center; gap: 10px; font-size: 14px; }

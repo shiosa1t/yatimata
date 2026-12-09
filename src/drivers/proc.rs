@@ -1,9 +1,9 @@
-//! 外部コマンドの起動。
+//! Launching external commands.
 //!
-//! 子プロセスは必ず引数の配列で起動し、シェルを通さない。モデルが渡した文字列を
-//! コマンド名やオプションとして使わない(Arsenal 資料 p.13)。
-//! すべての起動に時間の上限があり、起動中の PID はファイルに残す。
-//! 核が落ちても、独立したウォッチドッグがこのファイルを見て止められるようにするため。
+//! Child processes are always started with an argument array, never through a shell. Strings
+//! supplied by the model are never used as command names or options.
+//! Every launch has a time limit, and the PIDs of running children are written to files,
+//! so that an independent watchdog can find and stop them even if the kernel dies.
 
 use anyhow::{anyhow, Context, Result};
 use std::collections::BTreeMap;
@@ -17,10 +17,10 @@ use std::time::{Duration, Instant};
 static ACTIVE_DIR: OnceLock<PathBuf> = OnceLock::new();
 static ACTIVE: Mutex<BTreeMap<i32, String>> = Mutex::new(BTreeMap::new());
 
-/// 起動中の PID を書き出す場所を決める。核の起動時に一度だけ呼ぶ。
+/// Set where the PIDs of running children are written. Called once when the kernel starts.
 pub fn set_active_dir(dir: &Path) {
     std::fs::create_dir_all(dir).ok();
-    // 前回の残りを消す。前回の子プロセスの後始末は、核の復旧処理とウォッチドッグが担う。
+    // Remove stale PID files only. Stopping children of an earlier run is the job of kernel recovery and the watchdog.
     if let Ok(rd) = std::fs::read_dir(dir) {
         for e in rd.flatten() {
             std::fs::remove_file(e.path()).ok();
@@ -43,12 +43,12 @@ fn unregister(pid: i32) {
     }
 }
 
-/// ある機材のために動いている子プロセスの数。停止の確認に使う。
+/// Number of child processes running for a device. Used to verify that it stopped.
 pub fn active_for(owner: &str) -> usize {
     ACTIVE.lock().unwrap().values().filter(|o| o.as_str() == owner).count()
 }
 
-/// ある機材のために動いている子プロセスを止める。
+/// Stop the child processes running for a device.
 pub fn kill_for(owner: &str) {
     let pids: Vec<i32> = ACTIVE.lock().unwrap().iter().filter(|(_, o)| o.as_str() == owner).map(|(p, _)| *p).collect();
     for pid in pids {
@@ -56,7 +56,7 @@ pub fn kill_for(owner: &str) {
     }
 }
 
-/// すべての子プロセスを止める(緊急停止)。
+/// Stop all child processes (emergency stop).
 pub fn kill_all() {
     let pids: Vec<i32> = ACTIVE.lock().unwrap().keys().copied().collect();
     for pid in pids {
@@ -65,7 +65,7 @@ pub fn kill_all() {
 }
 
 fn signal_group(pid: i32, sig: i32) {
-    // SAFETY: 自分が起動した子プロセスのグループへシグナルを送るだけ。
+    // SAFETY: only signals the process group of a child we started ourselves.
     unsafe {
         libc::kill(-pid, sig);
     }
@@ -76,11 +76,11 @@ pub struct ToolResult {
     pub exit_code: Option<i32>,
     pub stdout: String,
     pub stderr: String,
-    /// 制限時間に達して止めた。
+    /// Stopped because the time limit was reached.
     pub timed_out: bool,
-    /// 取り消し(失効・緊急停止)で止めた。
+    /// Stopped by cancellation (revocation, emergency stop).
     pub cancelled: bool,
-    /// `stop_when` が真になって止めた(サイズ上限など)。
+    /// Stopped because `stop_when` became true (size limit, etc.).
     pub stopped_early: bool,
     pub elapsed_ms: i64,
 }
@@ -88,15 +88,15 @@ pub struct ToolResult {
 pub struct ToolRun<'a> {
     pub program: &'a Path,
     pub args: Vec<String>,
-    /// どの機材のための起動か。
+    /// Which device this launch is for.
     pub owner: &'a str,
     pub time_limit: Duration,
     pub cancel: Option<&'a AtomicBool>,
-    /// 定期的に呼ばれ、真を返したら止める。取得サイズの上限に使う。
+    /// Called periodically; the child is stopped when it returns true. Used for the capture size limit.
     pub stop_when: Option<&'a dyn Fn() -> bool>,
-    /// 止めるときに最初に送るシグナル。tcpdump は SIGINT で統計を出して終わる。
+    /// Signal sent first when stopping. tcpdump prints its statistics and exits on SIGINT.
     pub stop_signal: i32,
-    /// 出力を置く作業ディレクトリ。
+    /// Working directory for the output.
     pub scratch: &'a Path,
 }
 
@@ -111,7 +111,7 @@ fn read_capped(path: &Path) -> String {
     String::from_utf8_lossy(&s).to_string()
 }
 
-/// 外部コマンドを 1 つ起動して終わるまで待つ。
+/// Start one external command and wait for it to finish.
 pub fn run(r: ToolRun) -> Result<ToolResult> {
     std::fs::create_dir_all(r.scratch).ok();
     let tag = crate::util::new_id("tool");
@@ -125,14 +125,14 @@ pub fn run(r: ToolRun) -> Result<ToolResult> {
         .stdin(Stdio::null())
         .stdout(out)
         .stderr(err)
-        // 環境変数は最小限だけ渡す。
+        // Pass only a minimal environment.
         .env_clear()
         .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
         .env("LC_ALL", "C")
-        // 独立したプロセスグループにして、孫プロセスごと止められるようにする。
+        // Use a separate process group so that grandchildren can be stopped too.
         .process_group(0)
         .spawn()
-        .with_context(|| format!("起動できない: {}", r.program.display()))?;
+        .with_context(|| format!("cannot start: {}", r.program.display()))?;
     let pid = child.id() as i32;
     register(pid, r.owner);
 
@@ -157,13 +157,13 @@ pub fn run(r: ToolRun) -> Result<ToolResult> {
                 stop_sent_at = Some(Instant::now());
             }
         } else if stop_sent_at.map(|t| t.elapsed() > Duration::from_secs(3)).unwrap_or(false) {
-            // 穏やかな停止に応じなければ強制終了する。
+            // Kill it if it does not respond to the gentle stop.
             signal_group(pid, libc::SIGKILL);
         }
         std::thread::sleep(Duration::from_millis(20));
     };
     unregister(pid);
-    let status = status.map_err(|e| anyhow!("子プロセスの待機に失敗: {e}"))?;
+    let status = status.map_err(|e| anyhow!("waiting for the child process failed: {e}"))?;
     let res = ToolResult {
         exit_code: status.code(),
         stdout: read_capped(&out_path),
@@ -178,9 +178,9 @@ pub fn run(r: ToolRun) -> Result<ToolResult> {
     Ok(res)
 }
 
-/// 短い設定用コマンドを起動する(`ip` `iw` など)。
+/// Run a short configuration command (`ip`, `iw`, ...).
 pub fn run_quick(program: &str, args: &[&str], owner: &str, scratch: &Path) -> Result<ToolResult> {
-    let path = crate::cap::find_tool(program).ok_or_else(|| anyhow!("外部コマンドがない: {program}"))?;
+    let path = crate::cap::find_tool(program).ok_or_else(|| anyhow!("external command not found: {program}"))?;
     run(ToolRun {
         program: &path,
         args: args.iter().map(|s| s.to_string()).collect(),
@@ -193,12 +193,12 @@ pub fn run_quick(program: &str, args: &[&str], owner: &str, scratch: &Path) -> R
     })
 }
 
-/// 成功(終了コード 0)でなければエラーにする。
+/// Turn anything but success (exit code 0) into an error.
 pub fn expect_ok(res: ToolResult, what: &str) -> Result<ToolResult> {
     if res.exit_code == Some(0) {
         Ok(res)
     } else {
-        Err(anyhow!("{what} に失敗(終了コード {:?}): {}", res.exit_code, res.stderr.trim().lines().last().unwrap_or("")))
+        Err(anyhow!("{what} failed (exit code {:?}): {}", res.exit_code, res.stderr.trim().lines().last().unwrap_or("")))
     }
 }
 
@@ -215,7 +215,7 @@ mod tests {
     #[test]
     fn runs_with_argument_array_not_shell() {
         let d = scratch();
-        // シェルなら展開される文字列が、そのまま 1 つの引数として渡ることを確かめる
+        // Check that a string a shell would expand is passed through as a single argument
         let res = run_quick("echo", &["$(id); echo injected"], "t", &d).unwrap();
         assert_eq!(res.stdout.trim(), "$(id); echo injected");
         std::fs::remove_dir_all(d).ok();
@@ -238,7 +238,7 @@ mod tests {
         .unwrap();
         assert!(res.timed_out);
         assert!(res.elapsed_ms < 5000);
-        assert_eq!(active_for("t"), 0, "終わった子プロセスは一覧から消える");
+        assert_eq!(active_for("t"), 0, "finished children are removed from the list");
         std::fs::remove_dir_all(d).ok();
     }
 

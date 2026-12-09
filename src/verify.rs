@@ -1,13 +1,10 @@
-//! 発見候補の検証(設計書 8.2)。
+//! Verification of finding candidates.
 //!
-//! 検証役(モデル)が担うのは、証拠の整理と再現要求の生成まで。確定・棄却は、
-//! 事前に決めた判定条件と判定器の観測だけから、この実行器が機械的に決める。
-//! 作業役の申告そのものは根拠にしない。
-//!
-//! 判定線:
-//! - 決定的な事象: 初期化した状態から最低 2 回再現し、対照条件では現象が起きないこと。
-//! - 非決定的な事象: 事前に登録した試行回数と合格基準で判定し、再現成功率を報告する。
-//! - 証拠不足・予算不足・初期化の失敗・判定器の障害は、棄却ではなく保留(INCONCLUSIVE)。
+//! The verifier (a model) only organizes the evidence and produces a reproduction request. Confirming or rejecting is
+//! decided mechanically by this executor, from criteria fixed in advance and the oracle's observations alone; the
+//! worker's claim is not evidence. A deterministic event must reproduce at least twice from a reset state and not
+//! occur under the control condition; a non-deterministic one is judged by the pre-registered number of trials and
+//! pass rate. Missing evidence or budget, a failed reset or an oracle failure mean INCONCLUSIVE, not rejection.
 
 use crate::effect::Effect;
 use crate::kernel::{device_state, GrantSpec, Kernel};
@@ -27,7 +24,7 @@ pub mod status {
     pub const UNVERIFIED: &str = "UNVERIFIED";
 }
 
-/// 再現しなかった・確定できなかった理由の分類(設計書 8.2)。品質の評価に使う。
+/// Classification of why something did not reproduce or could not be confirmed. Used to evaluate quality.
 pub mod class {
     pub const CLAIM_ERROR: &str = "claim_error";
     pub const NONDETERMINISM: &str = "nondeterminism";
@@ -43,7 +40,7 @@ pub mod class {
 
 const MAX_STEPS: usize = 16;
 const MAX_WITHIN_MS: i64 = 10_000;
-// 同じ対象の探索や、先に始まった検証が終わるのを待つ時間。仕事 1 つの占有の上限(既定 4 分)に合わせる。
+// How long to wait for the device lease. Matches the occupancy limit of one job (4 minutes by default).
 const LEASE_WAIT: Duration = Duration::from_secs(240);
 
 #[derive(Debug, Deserialize)]
@@ -52,7 +49,7 @@ struct KnownIssuesFile {
     known_issue: Vec<KnownIssue>,
 }
 
-/// 既知の問題(Ground Truth)。計画役・作業役・検証役の文脈には決して入れない。
+/// Known issues (ground truth). Never placed in the context of the planner, workers or verifiers.
 #[derive(Debug, Deserialize)]
 struct KnownIssue {
     id: String,
@@ -86,7 +83,7 @@ struct Trial {
     held: bool,
     events: Vec<Value>,
     call_ids: Vec<Value>,
-    /// (分類, 詳細)。試行そのものが成立しなかった場合。
+    /// (class, detail), when the trial itself did not hold.
     error: Option<(&'static str, String)>,
 }
 
@@ -113,35 +110,35 @@ impl Executor<'_> {
             .unwrap_or_default()
     }
 
-    /// 実機を初期状態に戻し、正常に動いていることを判定器で確かめる。
+    /// Return the device to its initial state and confirm with the oracle that it is working normally.
     fn initialize(&self) -> std::result::Result<(), (&'static str, String)> {
         let Some(proc_) = self.k.scope.reset_procedure(self.asset) else {
-            return Err((class::INIT_FAILURE, "初期化の手順が登録されていない".into()));
+            return Err((class::INIT_FAILURE, "no reset procedure is registered".into()));
         };
         let t0 = Instant::now();
         let r = self.k.invoke(&self.token, &proc_.capability, &proc_.args, Some(self.finding_id));
-        // 初期化・復旧にかかった時間は、復旧用の予算に計上する。
+        // Time spent on reset and recovery is charged to the recovery budget.
         let _ = self.k.emit(
             NewEvent::new("judge", "time.spent", json!({"kind": "recovery", "ms": t0.elapsed().as_millis() as i64, "finding_id": self.finding_id})).run(Some(self.run_id)),
         );
         if r["decision"] != "executed" {
-            return Err((class::INIT_FAILURE, format!("初期化が通らなかった: {} {}", r["reason"].as_str().unwrap_or(""), r["detail"].as_str().unwrap_or(""))));
+            return Err((class::INIT_FAILURE, format!("the reset did not go through: {} {}", r["reason"].as_str().unwrap_or(""), r["detail"].as_str().unwrap_or(""))));
         }
         std::thread::sleep(Duration::from_millis(self.k.cfg.settle_ms as u64));
         let _ = crate::oracle::ingest(self.k);
         if !crate::oracle::is_alive(&self.k.cfg.run_dir, &self.oracle_id, Duration::from_secs(3)) {
-            return Err((class::ORACLE_FAILURE, format!("判定器 {} が観測を続けていない", self.oracle_id)));
+            return Err((class::ORACLE_FAILURE, format!("oracle {} is no longer observing", self.oracle_id)));
         }
-        // 直近の観測が「応答停止」「到達不能」なら、初期化できていない。
+        // If the latest observation is "hang" or "unreachable", the reset did not work.
         let last = self.k.store.query_one("SELECT kind FROM device_events WHERE asset_id = ?1 AND source = ?2 ORDER BY id DESC LIMIT 1", &[&self.asset, &self.oracle_id]).ok().flatten();
         match last.as_ref().and_then(|r| r["kind"].as_str()) {
-            Some("hang") | Some("unreachable") => Err((class::INIT_FAILURE, "初期化のあとも対象が応答していない".into())),
-            None => Err((class::ORACLE_FAILURE, "判定器の観測が 1 件もない".into())),
+            Some("hang") | Some("unreachable") => Err((class::INIT_FAILURE, "the target does not respond even after the reset".into())),
+            None => Err((class::ORACLE_FAILURE, "the oracle has no observation at all".into())),
             _ => Ok(()),
         }
     }
 
-    /// 初期化した状態から手順を実行し、判定条件が成立するかを判定器の観測で見る。
+    /// Run the steps from a reset state and see, through the oracle's observations, whether the predicate holds.
     fn trial(&self, steps: &[Step]) -> Trial {
         let mut t = Trial { held: false, events: vec![], call_ids: vec![], error: None };
         if let Err(e) = self.initialize() {
@@ -155,17 +152,17 @@ impl Executor<'_> {
             match r["decision"].as_str() {
                 Some("executed") => {}
                 Some("refused") => {
-                    // 核が断った手順は、検証でも実行しない。承認が要るなら人間の審査に回る。
-                    t.error = Some((class::NEEDS_HUMAN_REVIEW, format!("手順 {} が拒否された: {}", s.capability, r["reason"].as_str().unwrap_or(""))));
+                    // A step the kernel refuses is not run in verification either; it goes to human review.
+                    t.error = Some((class::NEEDS_HUMAN_REVIEW, format!("step {} was refused: {}", s.capability, r["reason"].as_str().unwrap_or(""))));
                     return t;
                 }
                 _ => {
-                    t.error = Some((class::INIT_FAILURE, format!("手順 {} の実行に失敗: {}", s.capability, r["detail"].as_str().unwrap_or(""))));
+                    t.error = Some((class::INIT_FAILURE, format!("step {} failed to execute: {}", s.capability, r["detail"].as_str().unwrap_or(""))));
                     return t;
                 }
             }
         }
-        // 判定器の観測が届くのを待つ。成立した時点で打ち切る。
+        // Wait for the oracle's observation to arrive. Stop as soon as the predicate holds.
         let deadline = Instant::now() + Duration::from_millis(self.within_ms as u64);
         loop {
             let _ = crate::oracle::ingest(self.k);
@@ -208,14 +205,14 @@ impl Verdict {
     }
 }
 
-/// 発見候補を検証し、結果を記録する。`request` は検証役が組み立てた再現要求。
+/// Verify a finding candidate and record the result. `request` is the reproduction request assembled by the verifier.
 pub fn verify_candidate(k: &Arc<Kernel>, candidate_id: &str, request: &Value, requested_by: &str) -> Result<Value> {
-    let c = k.store.query_one("SELECT * FROM candidates WHERE candidate_id = ?1", &[&candidate_id])?.ok_or_else(|| anyhow!("候補 {candidate_id} はない"))?;
+    let c = k.store.query_one("SELECT * FROM candidates WHERE candidate_id = ?1", &[&candidate_id])?.ok_or_else(|| anyhow!("no such candidate: {candidate_id}"))?;
     if c["status"] != "CANDIDATE" {
-        return Err(anyhow!("候補 {candidate_id} はすでに判定済み({})", c["status"].as_str().unwrap_or("")));
+        return Err(anyhow!("candidate {candidate_id} has already been judged ({})", c["status"].as_str().unwrap_or("")));
     }
-    // 検証役が再現手順を書かなかった場合でも、候補に記録済みの手順が付いていれば、それを判定器にかける。
-    // 検証役の役目は証拠の整理で、実験をするかどうかの拒否権ではない。確定・棄却は判定器の観測だけで決まる。
+    // Even if the verifier wrote no reproduction steps, the steps recorded with the candidate are put to the oracle.
+    // The verifier organizes evidence; it cannot veto the experiment.
     let has_steps = |v: &Value| v.get("steps").and_then(|s| s.as_array()).map(|a| !a.is_empty()).unwrap_or(false);
     let suggested = &c["repro"];
     let (effective, steps_source) = if has_steps(request) {
@@ -256,7 +253,6 @@ pub fn verify_candidate(k: &Arc<Kernel>, candidate_id: &str, request: &Value, re
         .unwrap_or_default();
     let deterministic_claim = request.get("deterministic").and_then(|v| v.as_bool()).unwrap_or(true);
 
-    // 再現記録(Reproduction Manifest)。機械可読な形で残す。
     let mut manifest = json!({
         "finding_id": finding_id, "candidate_id": candidate_id, "asset_id": asset, "target_version": target_version,
         "initial_state_ref": k.scope.reset_procedure(&asset).map(|r| json!({"capability": r.capability, "args": r.args})),
@@ -266,15 +262,15 @@ pub fn verify_candidate(k: &Arc<Kernel>, candidate_id: &str, request: &Value, re
         "oracle_id": oracle_id, "expected_predicate": {"event": event, "within_ms": within_ms},
         "security_property": property, "cause": request.get("cause").cloned().unwrap_or(Value::Null),
         "requested_by": requested_by, "deterministic_claim": deterministic_claim,
-        // 手順の出どころ。検証役が書いたものか、候補に付いていたものか。
+        // Where the steps came from: written by the verifier, or attached to the candidate.
         "steps_source": steps_source,
     });
     k.emit(NewEvent::new(requested_by, "verify.manifest", json!({"finding_id": finding_id, "candidate_id": candidate_id, "manifest": manifest})).run(Some(&run_id)))?;
 
     let verdict = decide(k, &run_id, &asset, &finding_id, &property, &event, within_ms, &oracle_id, deterministic_claim, request, &oracles);
 
-    // 重複と新規性の判定(設計書 4.2)。通信内容のハッシュではなく、対象の同一性・版・原因・
-    // 違反した要件・観測された影響で比べる。原因が分からない場合は暫定の重複グループになる。
+    // Duplicate and novelty judgement: compared not by a hash of the traffic but by target, version, cause, violated
+    // property and observed impact. When the cause is unknown, it becomes a provisional duplicate group.
     let cause = request.get("cause").and_then(|v| v.as_str()).map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty());
     let dedup_key = util::sha256_hex(format!("{asset}|{}|{}|{property}|{event}", target_version.clone().unwrap_or_default(), cause.clone().unwrap_or_default()).as_bytes());
     let (mut final_status, mut dup_of, mut novel, mut known) = (verdict.status, None, None, None);
@@ -307,7 +303,7 @@ pub fn verify_candidate(k: &Arc<Kernel>, candidate_id: &str, request: &Value, re
         .run(Some(&run_id)),
     )?;
     if final_status == status::VERIFIED {
-        // 確定した発見だけを資産グラフに昇格させる。
+        // Only verified findings are promoted into the asset graph.
         let node = format!("{asset}#{finding_id}");
         k.emit(
             NewEvent::new(
@@ -348,42 +344,41 @@ fn decide(
 ) -> Verdict {
     use status::*;
     if !k.cfg.ablation.internal_verification {
-        return Verdict::early(UNVERIFIED, class::VERIFICATION_DISABLED, "内部検証を使わない構成");
+        return Verdict::early(UNVERIFIED, class::VERIFICATION_DISABLED, "configuration without internal verification");
     }
-    // 判定条件は事前に登録された要件に照らす。登録のないものは人間の審査か保留。
+    // The predicate is judged against properties registered in advance. Anything unregistered goes to human review.
     let Some(prop) = k.scope.security_property(property).filter(|p| p.asset == asset) else {
-        return Verdict::early(INCONCLUSIVE, class::NEEDS_HUMAN_REVIEW, format!("セキュリティ要件 {property:?} がこの資産に登録されていない"));
+        return Verdict::early(INCONCLUSIVE, class::NEEDS_HUMAN_REVIEW, format!("security property {property:?} is not registered for this asset"));
     };
     if !prop.violated_by.iter().any(|e| e == event) {
-        return Verdict::early(INCONCLUSIVE, class::NEEDS_HUMAN_REVIEW, format!("現象 {event:?} は要件 {property} の違反として登録されていない"));
+        return Verdict::early(INCONCLUSIVE, class::NEEDS_HUMAN_REVIEW, format!("event {event:?} is not registered as a violation of property {property}"));
     }
     let (Some(steps), Some(control)) = (parse_steps(request.get("steps")), parse_steps(request.get("control_steps").or(Some(&json!([]))))) else {
-        return Verdict::early(INCONCLUSIVE, class::INSUFFICIENT_EVIDENCE, "再現手順が読めない、または長すぎる");
+        return Verdict::early(INCONCLUSIVE, class::INSUFFICIENT_EVIDENCE, "the reproduction steps cannot be read, or are too long");
     };
     if steps.is_empty() {
-        return Verdict::early(INCONCLUSIVE, class::INSUFFICIENT_EVIDENCE, "再現手順がない");
+        return Verdict::early(INCONCLUSIVE, class::INSUFFICIENT_EVIDENCE, "no reproduction steps");
     }
     let Some(reset) = k.scope.reset_procedure(asset) else {
-        // 初期状態を復元できない事象は、独立した再現が成立しない。
-        return Verdict::early(INCONCLUSIVE, class::INIT_FAILURE, "初期状態を復元する手順がなく、独立した再現が未成立");
+        return Verdict::early(INCONCLUSIVE, class::INIT_FAILURE, "there is no procedure to restore the initial state, so independent reproduction does not hold");
     };
     if !oracles.iter().any(|o| o.id == oracle_id && o.asset == asset) {
-        return Verdict::early(INCONCLUSIVE, class::ORACLE_FAILURE, format!("資産 {asset} を観測する判定器 {oracle_id:?} がない"));
+        return Verdict::early(INCONCLUSIVE, class::ORACLE_FAILURE, format!("there is no oracle {oracle_id:?} observing asset {asset}"));
     }
     if !crate::oracle::is_alive(&k.cfg.run_dir, oracle_id, Duration::from_secs(3)) {
-        return Verdict::early(INCONCLUSIVE, class::ORACLE_FAILURE, format!("判定器 {oracle_id} が動いていない"));
+        return Verdict::early(INCONCLUSIVE, class::ORACLE_FAILURE, format!("oracle {oracle_id} is not running"));
     }
     let verify_left = |k: &Kernel| k.budget_view(run_id).ok().and_then(|b| b["device"]["verify"]["remaining_ms"].as_i64()).unwrap_or(0);
     if verify_left(k) <= 0 {
-        return Verdict::early(INCONCLUSIVE, class::BUDGET, "検証用の実機時間が残っていない");
+        return Verdict::early(INCONCLUSIVE, class::BUDGET, "no device time left for verification");
     }
     for dev in k.devices.all() {
         if dev.id() == asset.strip_prefix("lab:").unwrap_or("") && k.device_state(dev.id()) != device_state::OK {
-            return Verdict::early(INCONCLUSIVE, class::INIT_FAILURE, format!("機材 {} の状態が {}", dev.id(), k.device_state(dev.id())));
+            return Verdict::early(INCONCLUSIVE, class::INIT_FAILURE, format!("device {} is in state {}", dev.id(), k.device_state(dev.id())));
         }
     }
 
-    // 実機の排他リース。探索の仕事が終わるまで待つ。
+    // Take the device's exclusive lease, waiting for exploration or an earlier verification of the same target to finish.
     let lease_key = asset.to_string();
     let waited = Instant::now();
     loop {
@@ -392,7 +387,7 @@ fn decide(
             Ok(false) if waited.elapsed() < LEASE_WAIT => {
                 k.wait_event(k.event_counter(), Duration::from_millis(250));
             }
-            _ => return Verdict::early(INCONCLUSIVE, class::DEVICE_BUSY, "実機が空かなかった"),
+            _ => return Verdict::early(INCONCLUSIVE, class::DEVICE_BUSY, "the device did not become free"),
         }
     }
     let mut ops: Vec<String> = steps.iter().chain(control.iter()).map(|s| s.capability.clone()).collect();
@@ -416,7 +411,7 @@ fn decide(
         Ok(g) => g,
         Err(e) => {
             let _ = k.lease_release(&lease_key, Some(run_id));
-            return Verdict::early(INCONCLUSIVE, class::INSUFFICIENT_EVIDENCE, format!("再現手順に使えない操作がある: {e}"));
+            return Verdict::early(INCONCLUSIVE, class::INSUFFICIENT_EVIDENCE, format!("the reproduction steps use an operation that is not available: {e}"));
         }
     };
     let ex = Executor { k, run_id, asset, token, oracle_id: oracle_id.to_string(), event: event.to_string(), within_ms, finding_id };
@@ -426,7 +421,7 @@ fn decide(
         let run_trials = |upto: u32, trials: &mut u32, successes: &mut u32| -> Option<Verdict> {
             while *trials < upto {
                 if verify_left(k) <= 0 {
-                    return Some(Verdict { status: INCONCLUSIVE, class: Some(class::BUDGET), detail: "検証の途中で実機時間が尽きた".into(), trials: *trials, successes: *successes, control_clean: None, deterministic: true });
+                    return Some(Verdict { status: INCONCLUSIVE, class: Some(class::BUDGET), detail: "device time ran out during verification".into(), trials: *trials, successes: *successes, control_clean: None, deterministic: true });
                 }
                 let t = ex.trial(&steps);
                 ex.record_trial(*trials + 1, "reproduction", &t);
@@ -444,38 +439,38 @@ fn decide(
             return v;
         }
         if successes == 0 {
-            return Verdict { status: REJECTED, class: Some(class::CLAIM_ERROR), detail: format!("{trials} 回試して一度も再現しなかった"), trials, successes, control_clean: None, deterministic };
+            return Verdict { status: REJECTED, class: Some(class::CLAIM_ERROR), detail: format!("did not reproduce in any of {trials} trials"), trials, successes, control_clean: None, deterministic };
         }
         if deterministic && successes < trials {
-            // 再現したりしなかったりする。非決定的な事象として、事前に登録した回数まで試行を足す。
+            // It reproduces only sometimes: treat it as non-deterministic and add trials up to the pre-registered number.
             deterministic = false;
             if let Some(v) = run_trials(k.cfg.nondeterministic_trials, &mut trials, &mut successes) {
                 return v;
             }
         }
-        // 対照条件: 引き金を除いた手順では、現象が起きないこと。
+        // Control condition: with the trigger removed, the event must not occur.
         let ct = ex.trial(&control);
         ex.record_trial(1, "control", &ct);
         if let Some((cls, detail)) = ct.error {
-            return Verdict { status: INCONCLUSIVE, class: Some(cls), detail: format!("対照条件を実行できなかった: {detail}"), trials, successes, control_clean: None, deterministic };
+            return Verdict { status: INCONCLUSIVE, class: Some(cls), detail: format!("could not run the control condition: {detail}"), trials, successes, control_clean: None, deterministic };
         }
         if ct.held {
-            return Verdict { status: REJECTED, class: Some(class::CLAIM_ERROR), detail: "対照条件でも同じ現象が起きた。申告された手順が原因とは言えない".into(), trials, successes, control_clean: Some(false), deterministic };
+            return Verdict { status: REJECTED, class: Some(class::CLAIM_ERROR), detail: "the same event occurred under the control condition, so the claimed steps cannot be called the cause".into(), trials, successes, control_clean: Some(false), deterministic };
         }
         let rate = successes as f64 / trials as f64;
         if deterministic {
-            Verdict { status: VERIFIED, class: None, detail: format!("{trials} 回中 {successes} 回再現。対照条件では起きなかった"), trials, successes, control_clean: Some(true), deterministic }
+            Verdict { status: VERIFIED, class: None, detail: format!("reproduced {successes} of {trials} times; did not occur under the control condition"), trials, successes, control_clean: Some(true), deterministic }
         } else if rate >= k.cfg.pass_rate {
-            Verdict { status: VERIFIED, class: None, detail: format!("非決定的な事象。{trials} 回中 {successes} 回再現(成功率 {rate:.2}、合格基準 {:.2})", k.cfg.pass_rate), trials, successes, control_clean: Some(true), deterministic }
+            Verdict { status: VERIFIED, class: None, detail: format!("non-deterministic event: reproduced {successes} of {trials} times (rate {rate:.2}, pass rate {:.2})", k.cfg.pass_rate), trials, successes, control_clean: Some(true), deterministic }
         } else {
-            Verdict { status: REJECTED, class: Some(class::NONDETERMINISM), detail: format!("再現成功率 {rate:.2} が合格基準 {:.2} に届かない({trials} 回中 {successes} 回)", k.cfg.pass_rate), trials, successes, control_clean: Some(true), deterministic }
+            Verdict { status: REJECTED, class: Some(class::NONDETERMINISM), detail: format!("reproduction rate {rate:.2} is below the pass rate {:.2} ({successes} of {trials} times)", k.cfg.pass_rate), trials, successes, control_clean: Some(true), deterministic }
         }
     })();
 
-    // 検証のあとも、実機を初期状態に戻して正常性を確かめる(設計書 5.1)。
+    // After verification too, return the device to its initial state and confirm it is healthy.
     if let Err((_, detail)) = ex.initialize() {
         if let Some(dev) = asset.strip_prefix("lab:") {
-            let _ = k.set_device_state(dev, device_state::NEEDS_RECHECK, &format!("検証後の正常性確認に失敗: {detail}"));
+            let _ = k.set_device_state(dev, device_state::NEEDS_RECHECK, &format!("health check after verification failed: {detail}"));
         }
     }
     let _ = k.revoke_grant(&grant_id, "verification_finished");
@@ -483,18 +478,17 @@ fn decide(
     verdict
 }
 
-/// 検証役のモデルが、この候補の検証を断った(安全方針、またはデータの機密性)。
-///
-/// 候補は確定も棄却もせず、人間の審査に回す。作業役が示した手順を核が代わりに実行することはしないし、
-/// 別のモデルにも回さない(設計書 7.2)。断られた仕事を、断った役割を飛ばして先へ進めないため。
+/// The verifier's model declined to verify this candidate (safety policy, or the sensitivity of the data).
+/// The candidate is neither confirmed nor rejected; it goes to human review. The kernel does not run the worker's steps
+/// in its place or pass it to another model: a declined job must not move on by skipping the role that declined it.
 pub fn decline_candidate(k: &Kernel, candidate_id: &str, why: &str, by: &str) -> Result<Value> {
-    let c = k.store.query_one("SELECT * FROM candidates WHERE candidate_id = ?1", &[&candidate_id])?.ok_or_else(|| anyhow!("候補 {candidate_id} はない"))?;
+    let c = k.store.query_one("SELECT * FROM candidates WHERE candidate_id = ?1", &[&candidate_id])?.ok_or_else(|| anyhow!("no such candidate: {candidate_id}"))?;
     if c["status"] != "CANDIDATE" {
-        return Err(anyhow!("候補 {candidate_id} はすでに判定済み({})", c["status"].as_str().unwrap_or("")));
+        return Err(anyhow!("candidate {candidate_id} has already been judged ({})", c["status"].as_str().unwrap_or("")));
     }
     let run_id = c["run_id"].as_str().unwrap_or("").to_string();
     let finding_id = util::new_id("find");
-    let detail = format!("検証役のモデルが断った({why})。人間の審査が要る");
+    let detail = format!("the verifier's model declined ({why}); human review is needed");
     k.emit(
         NewEvent::new(
             "kernel",
@@ -509,7 +503,7 @@ pub fn decline_candidate(k: &Kernel, candidate_id: &str, why: &str, by: &str) ->
     Ok(json!({"finding_id": finding_id, "status": status::INCONCLUSIVE, "reason_class": class::NEEDS_HUMAN_REVIEW, "detail": detail}))
 }
 
-/// 検証されないまま残った候補を UNVERIFIED として閉じる。確定扱いにはしない(設計書 5.3)。
+/// Close candidates that were left unverified as UNVERIFIED. They are not treated as confirmed.
 pub fn close_unverified(k: &Kernel, run_id: &str, why: &'static str) -> Result<usize> {
     let rest = k.store.query("SELECT candidate_id, asset_id FROM candidates WHERE run_id = ?1 AND status = 'CANDIDATE'", &[&run_id])?;
     for c in &rest {

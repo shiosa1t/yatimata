@@ -1,0 +1,29 @@
+/* Assistant panel on the dashboard, settings and monitor pages. Always visible on the right. */
+body.has-assist { padding-right: 424px; max-width: none; }
+#assist { position: fixed; top: 0; right: 0; bottom: 0; width: 360px; display: flex; flex-direction: column; background: #0A0A0A; border-left: 1px solid #262626; z-index: 5; }
+#assist .ahead { padding: 30px 24px 14px; font-size: 18px; font-weight: 700; }
+#assist .amsgs { flex: 1 1 0; min-height: 0; overflow: auto; display: flex; flex-direction: column; justify-content: flex-end; gap: 14px; padding: 0 24px 16px; }
+#assist .amsg { font-size: 15px; line-height: 24px; overflow-wrap: anywhere; white-space: pre-wrap; }
+#assist .amsg.me { align-self: flex-end; max-width: 280px; padding: 8px 14px; background: #1A1A1A; border-radius: 2px; }
+#assist .amsg.wait { color: #A1A1A1; }
+#assist .amsg .act { display: block; margin-top: 4px; font-size: 12px; color: #4C8DFF; }
+#assist form { display: flex; gap: 8px; padding: 0 24px 28px; }
+#assist input { flex: 1 1 0; min-width: 0; height: 48px; padding: 0 14px; background: #000; border: 1px solid #5C5C5C; border-radius: 2px; color: #EDEDED; font: inherit; font-size: 15px; }
+#assist button { flex: none; width: 48px; height: 48px; border: 0; border-radius: 2px; background: #EDEDED; color: #000; font-size: 18px; font-weight: 700; cursor: pointer; }
+#assist input:focus-visible, #assist button:focus-visible { outline: 2px solid #4C8DFF; outline-offset: 2px; }
+.assist-filled { outline: 2px solid #4C8DFF; outline-offset: 1px; }
+@media (max-width: 1100px) {
+  body.has-assist { padding-right: 20px; }
+  #assist { position: static; width: auto; height: 320px; margin-top: 24px; border-left: 0; border-top: 1px solid #262626; }
+}
+#assist .acard { display: flex; flex-direction: column; gap: 6px; padding: 12px 14px; background: #000; border: 1px solid #4C8DFF; border-radius: 2px; font-size: 14px; line-height: 22px; }
+#assist .acard b { font-size: 16px; }
+#assist .acard .arow { display: flex; gap: 10px; align-items: baseline; }
+#assist .acard .arow span { flex: none; width: 72px; color: #A1A1A1; font-size: 12px; }
+#assist .acard .arow code { font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; }
+#assist .acard .acheck { display: flex; align-items: center; gap: 8px; margin-top: 4px; font-size: 13px; }
+#assist .acard .acheck input { flex: none; width: 16px; height: 16px; padding: 0; accent-color: #4C8DFF; }
+#assist .acard .acreate { width: auto; height: 40px; padding: 0 16px; font-size: 14px; }
+#assist .acard .acreate:disabled { opacity: .4; cursor: default; }
+#assist .acard .anote { font-size: 12px; color: #A1A1A1; }
+#assist .acard .alink { color: #4C8DFF; font-size: 13px; }

@@ -1,5 +1,5 @@
-/* Yatimata はじめに。実行画面と同じ決まり: 地は黒、面は #0A0A0A、角の丸みは 2px。
-   朱色は「核が止めた」専用なので、ここでは使わない。済みは白、まだは灰色で表す。 */
+/* Yatimata settings. Same rules as the run screen: black ground, #0A0A0A panels, corner radius 2px.
+   Vermilion is reserved for "blocked by the kernel" and is not used here. Done is white, to-do is grey. */
 :root {
   --bg: #000000;
   --panel: #0A0A0A;
@@ -23,7 +23,8 @@ a { color: inherit; }
 .mono { font-family: var(--mono); }
 
 header { display: flex; align-items: center; gap: 20px; height: 56px; }
-#logo { display: block; height: 24px; width: auto; image-rendering: pixelated; }
+/* The wordmark sits in the lower two thirds of the logo image; raise it 4px to line up with the text beside it. */
+#logo { display: block; height: 24px; width: auto; image-rendering: pixelated; transform: translateY(-4px); }
 .title { font-size: 20px; font-weight: 700; }
 .btn { display: inline-flex; align-items: center; height: 40px; padding: 0 18px; border: 0; border-radius: var(--radius); background: var(--text); color: #000; font-weight: 700; font-size: 15px; text-decoration: none; white-space: nowrap; }
 .btn.ghost { background: transparent; color: var(--text); border: 1px solid var(--line-strong); font-weight: 500; }
@@ -78,5 +79,13 @@ input:focus-visible, textarea:focus-visible, select:focus-visible, button:focus-
   .row2 { grid-template-columns: 1fr; }
 }
 
-/* 受信専用のビルドであることの知らせ。 */
-#mode .rxonly { display: block; margin-top: 6px; color: var(--ink, inherit); font-weight: 600; }
+
+.title .ico { width: 20px; height: 20px; margin-right: 8px; vertical-align: -3px; }
+.tag { display: inline-flex; align-items: center; height: 28px; padding: 0 10px; border: 1px solid var(--line-strong); border-radius: var(--radius); font-size: 13px; white-space: nowrap; }
+.tag:empty { display: none; }
+label.field input[type="password"] { display: block; width: 100%; margin-top: 6px; padding: 9px 12px; background: #000; border: 1px solid var(--line-strong); border-radius: var(--radius); color: var(--text); font-family: var(--mono); font-size: 14px; line-height: 22px; }
+.keyrow { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding: 12px 14px; margin: 8px 0; background: #000; border: 1px solid var(--line-strong); border-radius: var(--radius); }
+.keyrow b { font-size: 15px; }
+.keyrow .st { font-size: 13px; color: var(--muted); }
+.keyrow input[type="password"] { flex: 1 1 220px; min-width: 0; padding: 8px 12px; background: #000; border: 1px solid var(--line-strong); border-radius: var(--radius); color: var(--text); font-family: var(--mono); font-size: 14px; }
+a.inline { color: var(--text); text-decoration: underline; text-underline-offset: 3px; }

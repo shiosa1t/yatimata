@@ -3,8 +3,9 @@
 /run
 /secrets
 /*.zip
-# その機械ごとの設定(機材の番号、許可範囲)。ひな形は config.example/。
+# Per-machine settings (device identifiers, scope, keys). Templates are in config.example/.
 /config
 *.bak-*
 /projects
 /bin
+/keys

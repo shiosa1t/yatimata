@@ -18,7 +18,7 @@ libc = "0.2"
 getrandom = "0.2"
 anyhow = "1"
 ureq = { version = "2", features = ["json"] }
-# Sign in with ChatGPT の ID トークン検証(RS256)と PKCE。どちらも ureq の依存にすでに入っている。
+# ID token verification (RS256) and PKCE for Sign in with ChatGPT. Both are already dependencies of ureq.
 ring = "0.17"
 base64 = "0.22"
 

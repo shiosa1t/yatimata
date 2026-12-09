@@ -1,10 +1,9 @@
-//! 判定器(設計書 8.1)。実機から事実を返す装置で、モデルの解釈を介さない。
+//! Oracles: devices that return facts from the real target, without a model's interpretation in between.
 //!
-//! 判定器は核から独立したプロセスとして動き、観測を自分の日誌(追記専用の JSONL)に書く。
-//! 核が落ちていても観測は続き、核は起動後に日誌から取り込む。実機の異常と核の生死を
-//! 切り分けて記録できる(設計書 3.3)。
-//!
-//! 観測の種類を足すには、`Probe` を実装して `build_probe` に 1 行足す(例: シリアルの起動表示、ping)。
+//! An oracle runs as a process independent of the kernel and writes its observations to its own journal (append-only JSONL).
+//! Observation continues even when the kernel is down, and the kernel ingests the journal after it starts. Anomalies of the target
+//! and the life or death of the kernel can thus be recorded separately.
+//! To add a kind of observation, implement `Probe` and add one line to `build_probe` (for example a serial boot banner, or ping).
 
 use crate::store::NewEvent;
 use crate::util;
@@ -20,12 +19,12 @@ use std::time::{Duration, Instant};
 #[serde(deny_unknown_fields)]
 pub struct OracleConfig {
     pub id: String,
-    /// 観測する対象の資産 ID。
+    /// The asset ID of the observed target.
     pub asset: String,
     pub kind: String,
     #[serde(default)]
     pub path: Option<String>,
-    /// これだけ生存通知が途絶えたら「応答停止」とする。
+    /// If heartbeats stop for this long, it is a "hang".
     #[serde(default)]
     pub hang_after: Option<String>,
 }
@@ -41,11 +40,11 @@ pub fn load_configs(path: &Path) -> Result<Vec<OracleConfig>> {
     if !path.exists() {
         return Ok(vec![]);
     }
-    let text = std::fs::read_to_string(path).with_context(|| format!("判定器の設定が読めない: {}", path.display()))?;
-    let f: OraclesFile = toml::from_str(&text).context("判定器の設定の書式が不正")?;
+    let text = std::fs::read_to_string(path).with_context(|| format!("cannot read the oracle configuration: {}", path.display()))?;
+    let f: OraclesFile = toml::from_str(&text).context("the oracle configuration is malformed")?;
     for o in &f.oracle {
         if !crate::scope::is_plain_id(&o.id) {
-            bail!("判定器の ID に使えない文字がある: {:?}", o.id);
+            bail!("the oracle ID contains characters that are not allowed: {:?}", o.id);
         }
     }
     Ok(f.oracle)
@@ -59,9 +58,9 @@ fn journal_path(run_dir: &Path, id: &str) -> PathBuf {
     journal_dir(run_dir).join(format!("{id}.jsonl"))
 }
 
-/// 生存の印の置き場所。メモリ上(/dev/shm)に置く。
-/// 記録と同じ SD カードに置くと、書き出し待ちで印が何秒も遅れ、動いている判定器を「動いていない」と誤って判定した。
-/// /dev/shm は誰でも書けるので、読む側は印の持ち主が日誌の持ち主と同じことを確かめる(`is_alive`)。
+/// Where the liveness mark lives: in memory (/dev/shm). On the same SD card as the records, writeback can delay the
+/// mark by seconds, and a running oracle would be judged "not running".
+/// Anyone can write to /dev/shm, so the reader checks that the mark's owner is the journal's owner (`is_alive`).
 fn alive_path(run_dir: &Path, id: &str) -> PathBuf {
     let shm = Path::new("/dev/shm");
     if shm.is_dir() {
@@ -73,26 +72,26 @@ fn alive_path(run_dir: &Path, id: &str) -> PathBuf {
     }
 }
 
-/// 判定器の日誌。連番とハッシュの連鎖を持ち、欠落と書き換えを検出できる。
+/// The oracle's journal. It has sequence numbers and a hash chain, so gaps and rewrites can be detected.
 pub struct Journal {
     file: std::fs::File,
     source: String,
     asset: String,
     seq: i64,
     prev: String,
-    /// 生存の印。開いたまま、同じ場所に上書きする。
+    /// The liveness mark. Kept open and overwritten in place.
     alive: Option<std::fs::File>,
     alive_written: std::cell::Cell<Option<Instant>>,
-    /// 日誌を記憶装置へ書き出す係への合図。観測の輪は、書き出しの完了を待たない。
+    /// The signal to the thread that flushes the journal to storage. The observation loop does not wait for the flush.
     sync: Option<std::sync::mpsc::Sender<()>>,
     alive_at: PathBuf,
 }
 
 impl Drop for Journal {
     fn drop(&mut self) {
-        // 合図の口を閉じると、書き出しの係は残りを書き出して終わる。
+        // Closing the signal's sender makes the flushing thread write out the rest and end.
         self.sync.take();
-        // 止まった判定器の印は残さない。
+        // A stopped oracle leaves no mark behind.
         if self.alive.is_some() {
             std::fs::remove_file(&self.alive_at).ok();
         }
@@ -100,8 +99,8 @@ impl Drop for Journal {
 }
 
 fn write_alive(f: &std::fs::File) -> bool {
-    // 同じ長さの 1 行を、同じ場所に上書きする。別名で書いて置き換える方法は、SD カードでは
-    // 置き換えのたびに書き出しを待たされ、印が何秒も遅れた。1 回の短い上書きなので、読む側が書きかけを見ることはない。
+    // Overwrite one fixed-length line in place. Write-then-rename waits for writeback on an SD card and delays the mark
+    // by seconds. It is one short overwrite, so a reader never sees a partial mark.
     use std::os::unix::fs::FileExt;
     let line = format!("{:020} {}\n", util::mono_ns(), util::boot_id());
     f.write_at(line.as_bytes(), 0).is_ok()
@@ -111,7 +110,7 @@ impl Journal {
     pub fn open(run_dir: &Path, source: &str, asset: &str) -> Result<Journal> {
         std::fs::create_dir_all(journal_dir(run_dir))?;
         let path = journal_path(run_dir, source);
-        // 既存の日誌の続きから書く。
+        // Continue from the end of an existing journal.
         let (mut seq, mut prev) = (0, "genesis".to_string());
         if let Ok(f) = std::fs::File::open(&path) {
             for line in BufReader::new(f).lines().map_while(Result::ok) {
@@ -122,13 +121,13 @@ impl Journal {
             }
         }
         let file = std::fs::OpenOptions::new().create(true).append(true).open(&path)?;
-        // リンクはたどらない。ほかの人が先に同じ名前を置いていたら開けず、印は打てない(判定器は動いていない扱いになる)。
+        // Links are not followed. If someone else put the same name there first, it cannot be opened and no mark is written (the oracle counts as not running).
         use std::os::unix::fs::OpenOptionsExt;
         let alive_at = alive_path(run_dir, source);
         let alive = std::fs::OpenOptions::new().create(true).truncate(false).write(true).mode(0o644).custom_flags(libc::O_NOFOLLOW).open(&alive_at).ok();
-        // 記憶装置への書き出し(fsync)は、SD カードでは数秒かかることがある。観測の輪の中で待つと、その間に届いた
-        // 通知の時刻が遅れて記録され、検証が「入れ直しの再起動」を「手順のあとの再起動」と取り違えた。
-        // 書き出しは別のスレッドに任せ、観測の輪は止めない。核は日誌を読んですぐ自分の記録に取り込む。
+        // fsync can take seconds on an SD card. Waiting for it inside the observation loop would delay the recorded time of
+        // notifications arriving meanwhile, and verification could mistake "the reboot of the reset" for "a reboot after the steps".
+        // So another thread flushes and the observation loop never blocks. The kernel reads and ingests the journal right away.
         let sync = file.try_clone().ok().map(|f| {
             let (tx, rx) = std::sync::mpsc::channel::<()>();
             std::thread::spawn(move || {
@@ -143,7 +142,7 @@ impl Journal {
         Ok(Journal { file, source: source.to_string(), asset: asset.to_string(), seq, prev, alive, alive_written: std::cell::Cell::new(None), sync, alive_at })
     }
 
-    /// 観測を 1 件書く。対象由来の時刻は信用しない前提で、別のフィールドに入れる。
+    /// Write one observation. Times that come from the target are not trusted and go in a separate field.
     pub fn write(&mut self, kind: &str, target_time: Option<&str>, detail: Value) -> Result<()> {
         self.seq += 1;
         let mut ev = json!({
@@ -164,9 +163,9 @@ impl Journal {
         Ok(())
     }
 
-    /// 判定器が生きていることを示す。核は、この印が新しいときだけ判定器の結果を信用する。
+    /// Show that the oracle is alive. The kernel trusts the oracle's results only while this mark is fresh.
     pub fn mark_alive(&self) {
-        // 書き込みは 0.5 秒に 1 回まで(SD カードへの書き込みを減らす)。
+        // Write at most once every 0.5 seconds (to reduce writes to the SD card).
         if self.alive_written.get().map(|t| t.elapsed() < Duration::from_millis(500)).unwrap_or(false) {
             return;
         }
@@ -176,16 +175,16 @@ impl Journal {
     }
 }
 
-/// 生存の印を消す。判定器を止めたあとの片付け用。
+/// Remove the liveness mark. For cleanup after an oracle is stopped.
 pub fn forget_alive(run_dir: &Path, id: &str) {
     std::fs::remove_file(alive_path(run_dir, id)).ok();
 }
 
-/// 判定器が今も観測を続けているか。印が `max_age` より古ければ false。
+/// Whether the oracle is still observing. False if the mark is older than `max_age`.
 pub fn is_alive(run_dir: &Path, id: &str, max_age: Duration) -> bool {
     use std::os::unix::fs::MetadataExt;
     let path = alive_path(run_dir, id);
-    // 印は、日誌を書いている本人(判定器)が置いた普通のファイルに限る。
+    // The mark must be a regular file placed by the one who writes the journal (the oracle).
     let (Ok(mark), Ok(journal)) = (std::fs::symlink_metadata(&path), std::fs::metadata(journal_path(run_dir, id))) else { return false };
     if !mark.file_type().is_file() || mark.uid() != journal.uid() {
         return false;
@@ -196,26 +195,26 @@ pub fn is_alive(run_dir: &Path, id: &str, max_age: Duration) -> bool {
     boot == util::boot_id() && util::mono_ns() - ns <= max_age.as_nanos() as i64
 }
 
-/// 観測の方法。
+/// A way of observing.
 pub trait Probe {
-    /// 観測を続ける。戻るのは、対象への接続が切れたときなど、やり直しが要るとき。
+    /// Keep observing. Returns when a restart is needed, for example when the connection to the target is lost.
     fn run(&mut self, journal: &mut Journal) -> Result<()>;
 }
 
 pub fn build_probe(cfg: &OracleConfig, base: &Path) -> Result<Box<dyn Probe>> {
     match cfg.kind.as_str() {
         "status_socket" => {
-            let p = cfg.path.as_deref().ok_or_else(|| anyhow!("status_socket には path が要る"))?;
+            let p = cfg.path.as_deref().ok_or_else(|| anyhow!("status_socket needs a path"))?;
             let path = if Path::new(p).is_absolute() { PathBuf::from(p) } else { base.join(p) };
             let hang_after = Duration::from_millis(util::parse_duration_ms(cfg.hang_after.as_deref().unwrap_or("600ms"))? as u64);
             Ok(Box::new(StatusSocketProbe { path, hang_after, last_boot: None, hung: false }))
         }
-        other => bail!("知らない判定器の種類: {other:?}"),
+        other => bail!("unknown oracle kind: {other:?}"),
     }
 }
 
-/// 対象の状態通知(`BOOT <回数> <起動からの時間>` と `HB ...`)を読む。
-/// 起動回数が変われば再起動、通知が途絶えれば応答停止として記録する。
+/// Read the target's status notifications (`BOOT <count> <time since boot>` and `HB ...`).
+/// A change of the boot count is recorded as a reboot; notifications stopping is recorded as a hang.
 pub struct StatusSocketProbe {
     path: PathBuf,
     hang_after: Duration,
@@ -225,7 +224,7 @@ pub struct StatusSocketProbe {
 
 impl Probe for StatusSocketProbe {
     fn run(&mut self, journal: &mut Journal) -> Result<()> {
-        let s = UnixStream::connect(&self.path).with_context(|| format!("対象の状態通知に接続できない: {}", self.path.display()))?;
+        let s = UnixStream::connect(&self.path).with_context(|| format!("cannot connect to the target's status notifications: {}", self.path.display()))?;
         s.set_read_timeout(Some(Duration::from_millis(100)))?;
         let mut r = BufReader::new(s);
         let mut last_seen = Instant::now();
@@ -234,7 +233,7 @@ impl Probe for StatusSocketProbe {
             journal.mark_alive();
             line.clear();
             match r.read_line(&mut line) {
-                Ok(0) => bail!("対象の状態通知が閉じた"),
+                Ok(0) => bail!("the target's status notifications were closed"),
                 Ok(_) => {
                     last_seen = Instant::now();
                     let mut it = line.split_whitespace();
@@ -254,7 +253,7 @@ impl Probe for StatusSocketProbe {
                     }
                 }
                 Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
-                    // 再起動の途中でも通知は途絶える。しばらく続いた場合だけ応答停止とする。
+                    // Notifications also stop in the middle of a reboot. Only a longer silence counts as a hang.
                     if !self.hung && last_seen.elapsed() > self.hang_after {
                         self.hung = true;
                         journal.write("hang", None, json!({"silent_ms": last_seen.elapsed().as_millis() as u64}))?;
@@ -266,7 +265,7 @@ impl Probe for StatusSocketProbe {
     }
 }
 
-/// 判定器を 1 つ動かし続ける。対象に届かない間は、その旨を記録して待つ。
+/// Keep one oracle running. While the target is unreachable, record that and wait.
 pub fn run_oracle(cfg: &OracleConfig, base: &Path, run_dir: &Path, stop: &dyn Fn() -> bool) -> Result<()> {
     let mut journal = Journal::open(run_dir, &cfg.id, &cfg.asset)?;
     let mut probe = build_probe(cfg, base)?;
@@ -290,8 +289,8 @@ pub fn run_oracle(cfg: &OracleConfig, base: &Path, run_dir: &Path, stop: &dyn Fn
     Ok(())
 }
 
-/// 判定器の日誌を記録層へ取り込む。返り値は取り込んだ件数。
-/// 連番の飛びとハッシュの不一致は `oracle.gap` として残す。
+/// Ingest the oracles' journals into the record layer. Returns the number ingested.
+/// Gaps in the sequence and hash mismatches are kept as `oracle.gap`.
 pub fn ingest(kernel: &crate::kernel::Kernel) -> Result<usize> {
     let dir = journal_dir(&kernel.cfg.run_dir);
     let Ok(rd) = std::fs::read_dir(&dir) else { return Ok(0) };
@@ -308,12 +307,12 @@ pub fn ingest(kernel: &crate::kernel::Kernel) -> Result<usize> {
         let (mut expect, mut prev_hash): (i64, Option<String>) = (0, None);
         for line in BufReader::new(f).lines().map_while(Result::ok) {
             let Ok(mut v) = serde_json::from_str::<Value>(&line) else {
-                // 書きかけの最終行はまだ取り込まない。
+                // A final line still being written is not ingested yet.
                 continue;
             };
             let seq = v["seq"].as_i64().unwrap_or(0);
             let hash = v["hash"].as_str().unwrap_or("").to_string();
-            // 日誌そのものの整合性(連番と連鎖)を確かめる。
+            // Check the integrity of the journal itself (sequence and chain).
             let body_ok = {
                 let obj = v.as_object_mut().unwrap();
                 obj.remove("hash");
@@ -333,7 +332,7 @@ pub fn ingest(kernel: &crate::kernel::Kernel) -> Result<usize> {
             if seq <= last {
                 continue;
             }
-            // 判定器が名乗る資産が許可範囲にないものは取り込まない。
+            // Observations whose claimed asset is not in the scope are not ingested.
             let asset = v["asset_id"].as_str().unwrap_or("");
             if !kernel.scope.has_asset(asset) {
                 continue;
